@@ -1,0 +1,8 @@
+data/*.csv
+data/bot_state.json
+data/bot_state.json.tmp
+data/status.json
+data/bot.log
+data/HALT
+__pycache__/
+.env
