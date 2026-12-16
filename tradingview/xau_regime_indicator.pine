@@ -247,7 +247,7 @@ if showTbl and barstate.islast
     typSl   = tSlAtr * atr
     minRisk = f_minLotRiskPct(typSl)
     posTxt  = pos == 0 ? "空手" : (pos == 1 ? "多" : "空") + (kind == 1 ? "（趨勢）" : "（回歸）")
-    wr      = nTrades > 0 ? nWins / nTrades * 100 : 0.0
+    wr      = nTrades > 0 ? float(nWins) / nTrades * 100 : 0.0
     f_row(0,  "市場狀態", regimeTxt, isTrend ? color.teal : isRange ? color.orange : color.gray)
     f_row(1,  "ADX / 效率比", str.tostring(adx, "#.0") + " / " + str.tostring(er, "#.00"), color.white)
     f_row(2,  "波動分位", str.tostring(volRank, "#") + "%" + (isHighVol ? " 高" : isLowVol ? " 低" : ""), isHighVol ? color.red : color.white)

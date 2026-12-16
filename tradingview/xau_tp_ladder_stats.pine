@@ -1,0 +1,310 @@
+//@version=6
+// XAU 多重確認 + TP 階梯 + 真實期望值 v1
+// 用途：檢查「SL 10 / TP1 5 / TP2 10 / TP3 20 + 高勝率」這類短線系統，實際每筆的期望值是正還是負。
+// 統計原則（保守）：
+//   1. 訊號只在 K 棒收盤確認，下一根開盤價進場（不用訊號棒收盤價）
+//   2. 同一根 K 同時碰到止損和止盈 → 算止損先到
+//   3. 一次只持有一筆，持倉中出現的訊號不計入
+//   4. 每筆扣點差；同時列出「隨機漫步基準命中率」做對照
+indicator("XAU 多重確認 + TP 階梯 + 真實期望值", shorttitle="XAU-TPLadder", overlay=true, max_labels_count=500)
+
+// ───────── 進場觸發 ─────────
+grpS    = "進場觸發"
+trig    = input.string("EMA 交叉", "觸發方式", options=["EMA 交叉", "Supertrend 翻轉"], group=grpS)
+emaFLen = input.int(9, "快 EMA", minval=1, group=grpS)
+emaSLen = input.int(21, "慢 EMA", minval=2, group=grpS)
+stMult  = input.float(3.0, "Supertrend 倍數", step=0.1, group=grpS)
+stLen   = input.int(10, "Supertrend ATR 週期", minval=1, group=grpS)
+dirMode = input.string("多空都做", "方向", options=["多空都做", "只做多", "只做空"], group=grpS)
+
+// ───────── 濾網 ─────────
+grpV   = "濾網 1：成交量"
+useVol = input.bool(true, "啟用", group=grpV)
+volLvl = input.float(1.2, "成交量 ≥ 平均 ×", step=0.1, group=grpV)
+volLb  = input.int(20, "平均回看根數", minval=1, group=grpV)
+
+grpMo   = "濾網 2：RSI 動能"
+useMom  = input.bool(true, "啟用", group=grpMo)
+rsiLen  = input.int(12, "RSI 週期", minval=2, group=grpMo)
+rsiOB   = input.float(65, "超買", group=grpMo)
+rsiOS   = input.float(32, "超賣", group=grpMo)
+momMode = input.string("順勢", "模式", options=["順勢", "反轉"], tooltip="順勢：做多要求 50 < RSI < 超買。反轉：做多要求近 5 根 RSI 曾低於超賣。", group=grpMo)
+
+grpMa   = "濾網 3：MACD"
+useMacd = input.bool(false, "啟用", group=grpMa)
+mFast   = input.int(12, "快線", minval=1, group=grpMa)
+mSlow   = input.int(26, "慢線", minval=2, group=grpMa)
+mSig    = input.int(9, "訊號線", minval=1, group=grpMa)
+
+grpHa    = "濾網 4：平均 K（Heikin Ashi）"
+useHa    = input.bool(false, "啟用", group=grpHa)
+haN      = input.int(3, "連續確認根數", minval=1, group=grpHa)
+haShadow = input.float(0.1, "反向影線最大比例", step=0.05, group=grpHa)
+
+grpSe     = "時段"
+useSess   = input.bool(true, "避開流動性差時段", group=grpSe)
+blockSess = input.session("2045-2230", "避開時段 (UTC)", group=grpSe)
+
+// ───────── 止損 / 止盈 ─────────
+grpTp    = "止損 / 止盈"
+unitMode = input.string("固定美元", "距離單位", options=["固定美元", "ATR 倍數"], group=grpTp)
+atrLen   = input.int(14, "ATR 週期（ATR 模式用）", minval=1, group=grpTp)
+slD      = input.float(10, "SL 距離", minval=0.01, group=grpTp)
+tp1D     = input.float(5, "TP1 距離", minval=0.01, group=grpTp)
+tp2D     = input.float(10, "TP2 距離", minval=0.01, group=grpTp)
+tp3D     = input.float(20, "TP3 距離", minval=0.01, group=grpTp)
+w1       = input.float(33, "TP1 平倉 %", minval=0, maxval=100, group=grpTp)
+w2       = input.float(33, "TP2 平倉 %（剩下的留給 TP3）", minval=0, maxval=100, group=grpTp)
+beAfter1 = input.bool(true, "TP1 後止損移到進場價（保本）", group=grpTp)
+maxBars  = input.int(240, "最多持有根數（時間出場）", minval=1, group=grpTp)
+
+// ───────── 成本與帳戶 ─────────
+grpC      = "成本與帳戶"
+spreadUsd = input.float(0.22, "點差 (USD/盎司)", minval=0, step=0.01, group=grpC)
+balance   = input.float(100, "帳戶本金 (USD)", minval=1, group=grpC)
+riskPct   = input.float(2, "每筆風險 (%)", minval=0.1, step=0.1, group=grpC)
+contract  = input.float(100, "1 手 = 幾盎司", minval=1, group=grpC)
+minLot    = input.float(0.01, "最小手數 / 步進", minval=0.001, group=grpC)
+
+grpSt     = "統計"
+statStart = input.time(timestamp("2020-01-01T00:00:00"), "統計起始時間（之前的交易不計）", group=grpSt)
+showTbl   = input.bool(true, "顯示統計表", group=grpSt)
+
+// ═════════ 計算 ═════════
+atr  = ta.atr(atrLen)
+unit = unitMode == "固定美元" ? 1.0 : atr
+
+emaF  = ta.ema(close, emaFLen)
+emaS  = ta.ema(close, emaSLen)
+emaUp = ta.crossover(emaF, emaS)
+emaDn = ta.crossunder(emaF, emaS)
+[stLine, stDir] = ta.supertrend(stMult, stLen)
+stUp  = stDir < 0 and stDir[1] > 0
+stDn  = stDir > 0 and stDir[1] < 0
+upTrig = trig == "EMA 交叉" ? emaUp : stUp
+dnTrig = trig == "EMA 交叉" ? emaDn : stDn
+
+volAvg = ta.sma(volume, volLb)
+volOK  = not useVol or na(volAvg) or volume >= volAvg * volLvl
+
+rsi       = ta.rsi(close, rsiLen)
+rsiLoSeen = ta.lowest(rsi, 5) < rsiOS
+rsiHiSeen = ta.highest(rsi, 5) > rsiOB
+momL = not useMom or (momMode == "順勢" ? (rsi > 50 and rsi < rsiOB) : rsiLoSeen)
+momS = not useMom or (momMode == "順勢" ? (rsi < 50 and rsi > rsiOS) : rsiHiSeen)
+
+[macdLine, macdSig, macdHist] = ta.macd(close, mFast, mSlow, mSig)
+macdL = not useMacd or macdLine > macdSig
+macdS = not useMacd or macdLine < macdSig
+
+var float haOpen = na
+haClose = (open + high + low + close) / 4
+haOpen := na(haOpen[1]) ? (open + close) / 2 : (haOpen[1] + haClose[1]) / 2
+haHi  = math.max(high, math.max(haOpen, haClose))
+haLo  = math.min(low, math.min(haOpen, haClose))
+haRng = haHi - haLo
+haBull = haClose > haOpen and haRng > 0 and (math.min(haOpen, haClose) - haLo) <= haShadow * haRng
+haBear = haClose < haOpen and haRng > 0 and (haHi - math.max(haOpen, haClose)) <= haShadow * haRng
+haL = not useHa or math.sum(haBull ? 1 : 0, haN) == haN
+haS = not useHa or math.sum(haBear ? 1 : 0, haN) == haN
+
+sessOK = not useSess or na(time(timeframe.period, blockSess, "UTC"))
+
+longSig  = dirMode != "只做空" and upTrig and volOK and momL and macdL and haL and sessOK
+shortSig = dirMode != "只做多" and dnTrig and volOK and momS and macdS and haS and sessOK
+
+w1f = w1 / 100
+w2f = math.min(w2 / 100, 1 - w1f)
+w3f = math.max(0.0, 1 - w1f - w2f)
+
+f_lots(float dist) =>
+    raw = (dist + spreadUsd) * contract > 0 ? balance * riskPct / 100 / ((dist + spreadUsd) * contract) : 0.0
+    math.floor(raw / minLot + 1e-9) * minLot
+
+// ═════════ 交易模擬 ═════════
+var int   pend     = 0
+var float pendUnit = na
+var int   pos      = 0
+var float entry    = na
+var float slPx     = na
+var float t1       = na
+var float t2       = na
+var float t3       = na
+var float stopPx   = na
+var float slDist   = na
+var float rem      = 0.0
+var float realR    = 0.0
+var int   stage    = 0
+var int   entryBar = na
+var float lots     = 0.0
+var bool  counted  = false
+
+var int   nT     = 0
+var int   nT1    = 0
+var int   nT2    = 0
+var int   nT3    = 0
+var int   nSL    = 0
+var int   nWin   = 0
+var float sumR   = 0.0
+var float grossW = 0.0
+var float grossL = 0.0
+var float peakR  = 0.0
+var float ddR    = 0.0
+var float sumUsd = 0.0
+
+if barstate.isconfirmed
+    // 1. 上一根的訊號 → 本根開盤進場
+    if pend != 0 and pos == 0
+        pos      := pend
+        pend     := 0
+        entry    := open
+        slDist   := slD * pendUnit
+        slPx     := entry - pos * slDist
+        t1       := entry + pos * tp1D * pendUnit
+        t2       := entry + pos * tp2D * pendUnit
+        t3       := entry + pos * tp3D * pendUnit
+        stopPx   := slPx
+        rem      := 1.0
+        realR    := 0.0
+        stage    := 0
+        entryBar := bar_index
+        counted  := time >= statStart
+        lots     := f_lots(slDist)
+
+    // 2. 持倉管理（止損優先）
+    if pos != 0
+        bool   done = false
+        string why  = ""
+        hitStop = pos == 1 ? low <= stopPx : high >= stopPx
+        if hitStop
+            px = pos == 1 ? math.min(open, stopPx) : math.max(open, stopPx)
+            realR += rem * (px - entry) * pos / slDist
+            rem   := 0.0
+            done  := true
+            why   := stage == 0 ? "SL" : "保本"
+        else
+            if stage < 1 and (pos == 1 ? high >= t1 : low <= t1)
+                realR += w1f * (t1 - entry) * pos / slDist
+                rem   -= w1f
+                stage := 1
+                if beAfter1
+                    stopPx := entry
+            if stage == 1 and (pos == 1 ? high >= t2 : low <= t2)
+                realR += w2f * (t2 - entry) * pos / slDist
+                rem   -= w2f
+                stage := 2
+            if stage == 2 and (pos == 1 ? high >= t3 : low <= t3)
+                realR += rem * (t3 - entry) * pos / slDist
+                rem   := 0.0
+                stage := 3
+                done  := true
+                why   := "TP3"
+            if not done and rem <= 1e-9
+                done := true
+                why  := "TP" + str.tostring(stage)
+            if not done and bar_index - entryBar >= maxBars
+                realR += rem * (close - entry) * pos / slDist
+                rem   := 0.0
+                done  := true
+                why   := "時間"
+        if done
+            r = realR - spreadUsd / slDist
+            if counted
+                nT   += 1
+                nT1  += stage >= 1 ? 1 : 0
+                nT2  += stage >= 2 ? 1 : 0
+                nT3  += stage >= 3 ? 1 : 0
+                nSL  += stage == 0 and why == "SL" ? 1 : 0
+                nWin += r > 0 ? 1 : 0
+                sumR += r
+                if r > 0
+                    grossW += r
+                else
+                    grossL -= r
+                peakR  := math.max(peakR, sumR)
+                ddR    := math.max(ddR, peakR - sumR)
+                sumUsd += r * slDist * lots * contract
+            label.new(bar_index, pos == 1 ? high : low, why + " " + str.tostring(r, "+#.##;-#.##") + "R",
+                 style = pos == 1 ? label.style_label_down : label.style_label_up,
+                 color = r > 0 ? color.new(color.green, 30) : color.new(color.red, 30), textcolor=color.white, size=size.tiny)
+            pos := 0
+
+    // 3. 新訊號（空手時才收）
+    if pos == 0 and pend == 0
+        if longSig or shortSig
+            pend     := longSig ? 1 : -1
+            pendUnit := unit
+            d    = slD * unit
+            lt   = f_lots(d)
+            txt  = (longSig ? "BUY" : "SELL") + "（下一根開盤進場）"
+            info = "SL " + str.tostring(d, "#.##") + "｜TP " + str.tostring(tp1D * unit, "#.##") + "/" + str.tostring(tp2D * unit, "#.##") + "/" + str.tostring(tp3D * unit, "#.##") + "｜" + (lt > 0 ? str.tostring(lt, "#.##") + " 手" : "0.01 手風險已超過設定")
+            label.new(bar_index, longSig ? low : high, longSig ? "BUY" : "SELL",
+                 style = longSig ? label.style_label_up : label.style_label_down,
+                 color = longSig ? color.new(#16a34a, 0) : color.new(#dc2626, 0), textcolor=color.white, size=size.small)
+            alert(syminfo.ticker + " " + txt + "｜" + info, alert.freq_once_per_bar_close)
+
+// ═════════ 繪圖 ═════════
+plot(pos != 0 ? entry : na, "進場", color.new(#38bdf8, 0), 1, plot.style_linebr)
+plot(pos != 0 ? stopPx : na, "止損", color.new(#ef4444, 0), 2, plot.style_linebr)
+plot(pos != 0 and stage < 1 ? t1 : na, "TP1", color.new(#22c55e, 0), 1, plot.style_linebr)
+plot(pos != 0 and stage < 2 ? t2 : na, "TP2", color.new(#f59e0b, 0), 1, plot.style_linebr)
+plot(pos != 0 and stage < 3 ? t3 : na, "TP3", color.new(#a855f7, 0), 1, plot.style_linebr)
+
+// ═════════ 統計表 ═════════
+var table tb = table.new(position.top_right, 3, 12, bgcolor=color.new(#171a20, 5), border_color=#2a2f37, border_width=1, frame_color=#2a2f37, frame_width=1)
+
+f_cell(int c, int r, string s, color col) =>
+    table.cell(tb, c, r, s, text_color=col, text_size=size.small, text_halign = c == 0 ? text.align_left : text.align_right)
+
+f_pct(float x) =>
+    na(x) ? "-" : str.tostring(x * 100, "#.#") + "%"
+
+if showTbl and barstate.islast
+    // 無漂移隨機漫步：先漲 a 再跌 b 的機率 = b / (a + b)
+    b1 = slD / (slD + tp1D)
+    b2 = beAfter1 ? b1 * tp1D / tp2D : slD / (slD + tp2D)
+    b3 = beAfter1 ? b2 * tp2D / tp3D : slD / (slD + tp3D)
+    u  = unit
+    beWr = (slD * u + spreadUsd) / ((slD + tp1D) * u)
+    hr1 = nT > 0 ? float(nT1) / nT : na
+    hr2 = nT > 0 ? float(nT2) / nT : na
+    hr3 = nT > 0 ? float(nT3) / nT : na
+    avgR = nT > 0 ? sumR / nT : na
+    pf   = grossL > 0 ? grossW / grossL : na
+    gray = color.new(#8b929a, 0)
+    f_cell(0, 0, "項目", gray)
+    f_cell(1, 0, "實際", gray)
+    f_cell(2, 0, "隨機基準", gray)
+    f_cell(0, 1, "TP1 命中", gray)
+    f_cell(1, 1, f_pct(hr1), hr1 > b1 ? color.green : color.red)
+    f_cell(2, 1, f_pct(b1), gray)
+    f_cell(0, 2, "TP2 命中", gray)
+    f_cell(1, 2, f_pct(hr2), hr2 > b2 ? color.green : color.red)
+    f_cell(2, 2, f_pct(b2), gray)
+    f_cell(0, 3, "TP3 命中", gray)
+    f_cell(1, 3, f_pct(hr3), hr3 > b3 ? color.green : color.red)
+    f_cell(2, 3, f_pct(b3), gray)
+    f_cell(0, 4, "先打 SL", gray)
+    f_cell(1, 4, f_pct(nT > 0 ? float(nSL) / nT : na), color.white)
+    f_cell(2, 4, f_pct(1 - b1), gray)
+    f_cell(0, 5, "只出 TP1 損益兩平勝率", gray)
+    f_cell(1, 5, f_pct(beWr), color.white)
+    f_cell(2, 5, "", gray)
+    f_cell(0, 6, "真實勝率（R > 0）", gray)
+    f_cell(1, 6, f_pct(nT > 0 ? float(nWin) / nT : na), color.white)
+    f_cell(2, 6, "", gray)
+    f_cell(0, 7, "★ 平均每筆（含點差）", color.white)
+    f_cell(1, 7, na(avgR) ? "-" : str.tostring(avgR, "+#.###;-#.###") + "R", avgR > 0 ? color.green : color.red)
+    f_cell(2, 7, "0R", gray)
+    f_cell(0, 8, "獲利因子", gray)
+    f_cell(1, 8, na(pf) ? "-" : str.tostring(pf, "#.##"), pf > 1 ? color.green : color.red)
+    f_cell(2, 8, "1.00", gray)
+    f_cell(0, 9, "累積 / 最大回撤", gray)
+    f_cell(1, 9, str.tostring(sumR, "+#.#;-#.#") + "R / " + str.tostring(ddR, "#.#") + "R", sumR > 0 ? color.green : color.red)
+    f_cell(2, 9, "", gray)
+    f_cell(0, 10, "累積 USD（依本金手數）", gray)
+    f_cell(1, 10, str.tostring(sumUsd, "+#.##;-#.##"), sumUsd > 0 ? color.green : color.red)
+    f_cell(2, 10, "", gray)
+    f_cell(0, 11, "交易筆數", gray)
+    f_cell(1, 11, str.tostring(nT), nT >= 100 ? color.white : color.orange)
+    f_cell(2, 11, nT >= 100 ? "" : "樣本 < 100", color.orange)
