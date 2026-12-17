@@ -1,0 +1,335 @@
+//@version=6
+// XAU Smart Money 計分系統（修正版）v1
+// 修正原版 V10.2 的問題：
+//   1. 不重繪：只在 K 棒收盤判斷；大週期資料用 [1] + lookahead_on，只讀已收盤的 K
+//   2. 去除重複計分：「強勢 K」與「位移」合併；「高波動」改成可選濾網，不再計分；
+//      與「折價區」互相矛盾的「結構創高」移除
+//   3. 止損 / 止盈 / 斐波容差 / 等低點容差改成 ATR 倍數（也可切回固定美元）
+//   4. 限價單會追蹤是否成交、是否過期、是否先到止盈而錯過，並統計真實期望值
+//   5. 警報理由 = 實際計分項目；PineConnector ID 改成自己填，限價訊號送限價單指令
+indicator("XAU Smart Money 修正版 v1", shorttitle="XAU-SMC", overlay=true, max_labels_count=500)
+
+// ───────── 計分 ─────────
+grpS     = "計分"
+minScore = input.int(6, "最低分數（滿分 10）", minval=1, maxval=10, group=grpS)
+emaF     = input.int(9, "快 EMA", minval=1, group=grpS)
+emaS     = input.int(21, "慢 EMA", minval=2, group=grpS)
+atrLen   = input.int(14, "ATR 週期", minval=1, group=grpS)
+sweepLb  = input.int(10, "掃流動性回看根數", minval=2, group=grpS)
+dispAtr  = input.float(0.8, "位移 K 實體 > ATR ×", step=0.1, group=grpS)
+fibLb    = input.int(20, "斐波區間根數", minval=5, group=grpS)
+fibTol   = input.float(0.25, "斐波 0.618 容差（ATR ×）", step=0.05, group=grpS)
+eqTol    = input.float(0.10, "等高 / 等低容差（ATR ×）", step=0.05, group=grpS)
+pdLb     = input.int(50, "溢價 / 折價區間根數", minval=5, group=grpS)
+useObv   = input.bool(true, "OBV 計分（黃金 CFD 只有報價量，參考性低）", group=grpS)
+
+// ───────── 濾網 ─────────
+grpF      = "濾網"
+htf       = input.timeframe("60", "大週期（方向 + FVG + OB）", group=grpF)
+useHtfDir = input.bool(true, "必須順大週期 EMA 方向", group=grpF)
+useVolF   = input.bool(false, "只在高波動時出訊號（ATR > 20 期平均）", group=grpF)
+useSess   = input.bool(true, "避開時段", group=grpF)
+blockSess = input.session("0000-0600", "避開時段（布達佩斯時間，同原版）", group=grpF)
+
+// ───────── 進出場 ─────────
+grpE      = "進出場"
+entryMode = input.string("限價：前一根反向 K 中點", "進場方式", options=["限價：前一根反向 K 中點", "市價：下一根開盤"], group=grpE)
+expiry    = input.int(5, "限價單幾根內沒成交就取消", minval=1, group=grpE)
+distMode  = input.string("ATR 倍數", "止損 / 止盈單位", options=["ATR 倍數", "固定美元"], group=grpE)
+slVal     = input.float(1.5, "止損", step=0.1, group=grpE)
+tpVal     = input.float(4.5, "止盈", step=0.1, tooltip="預設 1.5 / 4.5 ATR = 原版的 1:3；固定美元模式原版是 10 / 30", group=grpE)
+maxHold   = input.int(60, "最多持有根數", minval=1, group=grpE)
+
+// ───────── 成本與帳戶 ─────────
+grpC      = "成本與帳戶"
+spreadUsd = input.float(0.22, "點差 (USD/盎司)", minval=0, step=0.01, group=grpC)
+balance   = input.float(100, "帳戶本金 (USD)", minval=1, group=grpC)
+riskPct   = input.float(2, "每筆風險 (%)", minval=0.1, step=0.1, group=grpC)
+contract  = input.float(100, "1 手 = 幾盎司", minval=1, group=grpC)
+minLot    = input.float(0.01, "最小手數 / 步進", minval=0.001, group=grpC)
+
+// ───────── 自動下單（PineConnector）─────────
+grpW    = "自動下單（PineConnector）"
+pcId    = input.string("", "你的 License ID（空白 = 不送下單指令）", group=grpW)
+pcSym   = input.string("XAUUSD", "券商商品代碼", group=grpW)
+pipSize = input.float(0.1, "1 pip = 多少美元", step=0.01, group=grpW)
+
+grpSt     = "統計"
+statStart = input.time(timestamp("2020-01-01T00:00:00"), "統計起始時間", group=grpSt)
+showTbl   = input.bool(true, "顯示統計表", group=grpSt)
+
+// ═════════ 條件 ═════════
+atr     = ta.atr(atrLen)
+ema9    = ta.ema(close, emaF)
+ema21   = ta.ema(close, emaS)
+emaBull = ema9 > ema21
+emaBear = ema9 < ema21
+plot(ema9, "快 EMA", color.new(color.green, 20))
+plot(ema21, "慢 EMA", color.new(color.red, 20))
+
+bullSweep = low < ta.lowest(low, sweepLb)[1] and close > low + (high - low) * 0.5
+bearSweep = high > ta.highest(high, sweepLb)[1] and close < high - (high - low) * 0.5
+
+bullDisp = close > open and (close - open) > dispAtr * atr
+bearDisp = close < open and (open - close) > dispAtr * atr
+
+// 大週期：前一根已收盤 K 的 FVG / OB / EMA
+bullFvgX = close > open and close[1] > open[1] and close[2] > open[2] and low > high[2]
+bearFvgX = close < open and close[1] < open[1] and close[2] < open[2] and high < low[2]
+bullObX  = close[1] < open[1] and close > high[1]
+bearObX  = close[1] > open[1] and close < low[1]
+[hBullFvg, hBearFvg, hBullOb, hBearOb, hE9, hE21] = request.security(syminfo.tickerid, htf,
+     [bullFvgX[1], bearFvgX[1], bullObX[1], bearObX[1], ta.ema(close, emaF)[1], ta.ema(close, emaS)[1]],
+     lookahead=barmerge.lookahead_on)
+htfBull = hE9 > hE21
+htfBear = hE9 < hE21
+
+obv     = ta.obv
+obvBull = obv > obv[1]
+obvBear = obv < obv[1]
+
+swHi       = ta.highest(high, fibLb)
+swLo       = ta.lowest(low, fibLb)
+fibBuy     = swHi - (swHi - swLo) * 0.618
+fibSell    = swLo + (swHi - swLo) * 0.618
+nearFibBuy  = math.abs(close - fibBuy) <= fibTol * atr
+nearFibSell = math.abs(close - fibSell) <= fibTol * atr
+
+emaRejBuy  = low <= ema9 and close > ema9
+emaRejSell = high >= ema9 and close < ema9
+
+eqLows  = math.abs(low - low[1]) <= eqTol * atr and close > low
+eqHighs = math.abs(high - high[1]) <= eqTol * atr and close < high
+
+pdMid    = (ta.highest(high, pdLb) + ta.lowest(low, pdLb)) / 2
+discount = close < pdMid
+premium  = close > pdMid
+
+highVol = atr > ta.sma(atr, 20)
+sessOK  = not useSess or na(time(timeframe.period, blockSess, "Europe/Budapest"))
+
+// ═════════ 計分（10 項，各自獨立）═════════
+buyScore = (emaBull ? 1 : 0) + (bullSweep ? 1 : 0) + (bullDisp ? 1 : 0) + (hBullFvg ? 1 : 0) + (hBullOb ? 1 : 0) + (useObv and obvBull ? 1 : 0) + (nearFibBuy ? 1 : 0) + (emaRejBuy ? 1 : 0) + (eqLows ? 1 : 0) + (discount ? 1 : 0)
+sellScore = (emaBear ? 1 : 0) + (bearSweep ? 1 : 0) + (bearDisp ? 1 : 0) + (hBearFvg ? 1 : 0) + (hBearOb ? 1 : 0) + (useObv and obvBear ? 1 : 0) + (nearFibSell ? 1 : 0) + (emaRejSell ? 1 : 0) + (eqHighs ? 1 : 0) + (premium ? 1 : 0)
+
+buyWhy = (emaBull ? "✓ EMA 多頭\n" : "") + (bullSweep ? "✓ 掃流動性\n" : "") + (bullDisp ? "✓ 位移\n" : "") + (hBullFvg ? "✓ 大週期 FVG\n" : "") + (hBullOb ? "✓ 大週期 OB\n" : "") + (useObv and obvBull ? "✓ OBV\n" : "") + (nearFibBuy ? "✓ 斐波 0.618\n" : "") + (emaRejBuy ? "✓ EMA 回踩\n" : "") + (eqLows ? "✓ 等低點\n" : "") + (discount ? "✓ 折價區\n" : "")
+sellWhy = (emaBear ? "✓ EMA 空頭\n" : "") + (bearSweep ? "✓ 掃流動性\n" : "") + (bearDisp ? "✓ 位移\n" : "") + (hBearFvg ? "✓ 大週期 FVG\n" : "") + (hBearOb ? "✓ 大週期 OB\n" : "") + (useObv and obvBear ? "✓ OBV\n" : "") + (nearFibSell ? "✓ 斐波 0.618\n" : "") + (emaRejSell ? "✓ EMA 回踩\n" : "") + (eqHighs ? "✓ 等高點\n" : "") + (premium ? "✓ 溢價區\n" : "")
+
+buyRaw  = buyScore >= minScore and sessOK and (not useHtfDir or htfBull) and (not useVolF or highVol)
+sellRaw = sellScore >= minScore and sessOK and (not useHtfDir or htfBear) and (not useVolF or highVol)
+buySig  = buyRaw and not buyRaw[1] and not sellRaw
+sellSig = sellRaw and not sellRaw[1] and not buyRaw
+
+// 前 5 根內最近一根反向 K 的中點（原版沒檢查第 2 根是不是反向 K）
+f_lastMid(bool wantBear) =>
+    float m = na
+    for i = 1 to 5
+        if (wantBear and close[i] < open[i]) or (not wantBear and close[i] > open[i])
+            m := (high[i] + low[i]) / 2
+            break
+    m
+lastBearMid = f_lastMid(true)
+lastBullMid = f_lastMid(false)
+
+f_lots(float dist) =>
+    perLot = (dist + spreadUsd) * contract
+    raw    = perLot > 0 ? balance * riskPct / 100 / perLot : 0.0
+    math.floor(raw / minLot + 1e-9) * minLot
+
+unitNow = distMode == "ATR 倍數" ? atr : 1.0
+isLimit = entryMode == "限價：前一根反向 K 中點"
+
+// ═════════ 訂單 / 持倉模擬 ═════════
+var int   pDir   = 0
+var float pEntry = na
+var float pSl    = na
+var float pTp    = na
+var int   pBar   = na
+
+var int   pos     = 0
+var float entry   = na
+var float slPx    = na
+var float tpPx    = na
+var float risk    = na
+var int   entBar  = na
+var float lots    = 0.0
+var bool  counted = false
+var float p0      = na
+
+var int   nSig    = 0
+var int   nFill   = 0
+var int   nExpire = 0
+var int   nMiss   = 0
+var int   nT      = 0
+var int   nWin    = 0
+var float expW    = 0.0
+var float sumR    = 0.0
+var float grossW  = 0.0
+var float grossL  = 0.0
+var float peakR   = 0.0
+var float ddR     = 0.0
+var float sumUsd  = 0.0
+
+if barstate.isconfirmed
+    // 1. 持倉管理（止損優先）
+    if pos != 0 and bar_index > entBar
+        float  px  = na
+        string why = ""
+        if (pos == 1 ? low <= slPx : high >= slPx)
+            px  := pos == 1 ? math.min(open, slPx) : math.max(open, slPx)
+            why := "SL"
+        else if (pos == 1 ? high >= tpPx : low <= tpPx)
+            px  := pos == 1 ? math.max(open, tpPx) : math.min(open, tpPx)
+            why := "TP"
+        else if bar_index - entBar >= maxHold
+            px  := close
+            why := "時間"
+        if not na(px)
+            r = ((px - entry) * pos - spreadUsd) / risk
+            if counted
+                nT     += 1
+                nWin   += r > 0 ? 1 : 0
+                expW   += p0
+                sumR   += r
+                if r > 0
+                    grossW += r
+                else
+                    grossL -= r
+                peakR  := math.max(peakR, sumR)
+                ddR    := math.max(ddR, peakR - sumR)
+                sumUsd += r * risk * lots * contract
+            label.new(bar_index, pos == 1 ? high : low, why + " " + str.tostring(r, "+#.##;-#.##") + "R",
+                 style = pos == 1 ? label.style_label_down : label.style_label_up,
+                 color = r > 0 ? color.new(color.green, 30) : color.new(color.red, 30), textcolor=color.white, size=size.tiny)
+            pos := 0
+
+    // 2. 掛單成交 / 取消
+    if pDir != 0 and pos == 0 and bar_index > pBar
+        bool  filled = false
+        float fillPx = na
+        if not isLimit
+            filled := true
+            fillPx := open
+        else if bar_index - pBar > expiry
+            nExpire += 1
+            pDir    := 0
+        else if (pDir == 1 ? low <= pEntry : high >= pEntry)
+            filled := true
+            fillPx := pDir == 1 ? math.min(open, pEntry) : math.max(open, pEntry)
+        else if (pDir == 1 ? high >= pTp : low <= pTp)
+            nMiss += 1
+            pDir  := 0
+        if filled
+            e = fillPx
+            s = isLimit ? pSl : fillPx - pDir * math.abs(pEntry - pSl)
+            t = isLimit ? pTp : fillPx + pDir * math.abs(pTp - pEntry)
+            pos     := pDir
+            entry   := e
+            slPx    := s
+            tpPx    := t
+            risk    := math.abs(e - s)
+            entBar  := bar_index
+            lots    := f_lots(risk)
+            counted := time >= statStart
+            p0      := risk / (risk + math.abs(t - e))
+            pDir    := 0
+            if counted
+                nFill += 1
+            // 成交當根只檢查止損（保守）
+            if (pos == 1 ? low <= slPx : high >= slPx)
+                r = (-risk - spreadUsd) / risk
+                if counted
+                    nT     += 1
+                    expW   += p0
+                    sumR   += r
+                    grossL -= r
+                    peakR  := math.max(peakR, sumR)
+                    ddR    := math.max(ddR, peakR - sumR)
+                    sumUsd += r * risk * lots * contract
+                label.new(bar_index, pos == 1 ? high : low, "SL " + str.tostring(r, "+#.##;-#.##") + "R",
+                     style = pos == 1 ? label.style_label_down : label.style_label_up,
+                     color=color.new(color.red, 30), textcolor=color.white, size=size.tiny)
+                pos := 0
+
+    // 3. 新訊號（空手且沒有掛單時）
+    if (buySig or sellSig) and pos == 0 and pDir == 0
+        d    = buySig ? 1 : -1
+        mid  = buySig ? lastBearMid : lastBullMid
+        lim  = isLimit ? (na(mid) ? close : (d == 1 ? math.min(mid, close) : math.max(mid, close))) : close
+        sDist = slVal * unitNow
+        tDist = tpVal * unitNow
+        pDir   := d
+        pEntry := lim
+        pSl    := lim - d * sDist
+        pTp    := lim + d * tDist
+        pBar   := bar_index
+        if time >= statStart
+            nSig += 1
+        lt   = f_lots(sDist)
+        sc   = buySig ? buyScore : sellScore
+        kind = isLimit ? (d == 1 ? "BUY LIMIT" : "SELL LIMIT") : (d == 1 ? "BUY（下一根開盤）" : "SELL（下一根開盤）")
+        txt  = kind + "  " + str.tostring(sc) + "/10\n進場 " + str.tostring(lim, format.mintick) + "\n止損 " + str.tostring(pSl, format.mintick) + "\n止盈 " + str.tostring(pTp, format.mintick) + "\n" + (lt > 0 ? str.tostring(lt, "#.##") + " 手" : "0.01 手風險已超過設定") + "\n" + (d == 1 ? buyWhy : sellWhy)
+        label.new(bar_index, d == 1 ? low : high, txt,
+             style = d == 1 ? label.style_label_up : label.style_label_down,
+             color = d == 1 ? color.new(#16a34a, 0) : color.new(#dc2626, 0), textcolor=color.white, size=size.small, textalign=text.align_left)
+        alert(syminfo.ticker + " " + txt, alert.freq_once_per_bar_close)
+        if pcId != ""
+            slPips = str.tostring(math.round(sDist / pipSize))
+            tpPips = str.tostring(math.round(tDist / pipSize))
+            cmd = isLimit ? (d == 1 ? "buylimit" : "selllimit") : (d == 1 ? "buy" : "sell")
+            msg = pcId + "," + cmd + "," + pcSym + (isLimit ? ",price=" + str.tostring(lim, format.mintick) : "") + ",risk=" + str.tostring(riskPct) + ",sl=" + slPips + ",tp=" + tpPips
+            alert(msg, alert.freq_once_per_bar_close)
+
+// ═════════ 繪圖 ═════════
+plot(pDir != 0 ? pEntry : pos != 0 ? entry : na, "進場", color.new(#3b82f6, 0), 2, plot.style_linebr)
+plot(pDir != 0 ? pSl : pos != 0 ? slPx : na, "止損", color.new(#ef4444, 0), 2, plot.style_linebr)
+plot(pDir != 0 ? pTp : pos != 0 ? tpPx : na, "止盈", color.new(#22c55e, 0), 2, plot.style_linebr)
+
+// ═════════ 統計表 ═════════
+var table tb = table.new(position.top_right, 3, 11, bgcolor=color.new(#171a20, 5), border_color=#2a2f37, border_width=1, frame_color=#2a2f37, frame_width=1)
+
+f_cell(int c, int r, string s, color col) =>
+    table.cell(tb, c, r, s, text_color=col, text_size=size.small, text_halign = c == 0 ? text.align_left : text.align_right)
+
+f_pct(float x) =>
+    na(x) ? "-" : str.tostring(x * 100, "#.#") + "%"
+
+if showTbl and barstate.islast
+    gray = color.new(#8b929a, 0)
+    wr   = nT > 0 ? float(nWin) / nT : na
+    bw   = nT > 0 ? expW / nT : na
+    avgR = nT > 0 ? sumR / nT : na
+    pf   = grossL > 0 ? grossW / grossL : na
+    f_cell(0, 0, "SMC 計分統計", gray)
+    f_cell(1, 0, "實際", gray)
+    f_cell(2, 0, "對照", gray)
+    f_cell(0, 1, "訊號數", gray)
+    f_cell(1, 1, str.tostring(nSig), color.white)
+    f_cell(2, 1, "", gray)
+    f_cell(0, 2, "成交 / 過期 / 錯過", gray)
+    f_cell(1, 2, str.tostring(nFill) + " / " + str.tostring(nExpire) + " / " + str.tostring(nMiss), color.white)
+    f_cell(2, 2, isLimit ? "限價" : "市價", gray)
+    f_cell(0, 3, "已結束交易", gray)
+    f_cell(1, 3, str.tostring(nT), nT >= 100 ? color.white : color.orange)
+    f_cell(2, 3, nT >= 100 ? "" : "樣本 < 100", color.orange)
+    f_cell(0, 4, "勝率", gray)
+    f_cell(1, 4, f_pct(wr), wr > bw ? color.green : color.red)
+    f_cell(2, 4, "隨機 " + f_pct(bw), gray)
+    f_cell(0, 5, "★ 平均每筆（含點差）", color.white)
+    f_cell(1, 5, na(avgR) ? "-" : str.tostring(avgR, "+#.###;-#.###") + "R", avgR > 0 ? color.green : color.red)
+    f_cell(2, 5, "0R", gray)
+    f_cell(0, 6, "獲利因子", gray)
+    f_cell(1, 6, na(pf) ? "-" : str.tostring(pf, "#.##"), pf > 1 ? color.green : color.red)
+    f_cell(2, 6, "1.00", gray)
+    f_cell(0, 7, "累積 / 最大回撤", gray)
+    f_cell(1, 7, str.tostring(sumR, "+#.#;-#.#") + "R / " + str.tostring(ddR, "#.#") + "R", sumR > 0 ? color.green : color.red)
+    f_cell(2, 7, "", gray)
+    f_cell(0, 8, "累積 USD（依本金手數）", gray)
+    f_cell(1, 8, str.tostring(sumUsd, "+#.##;-#.##"), sumUsd > 0 ? color.green : color.red)
+    f_cell(2, 8, "", gray)
+    f_cell(0, 9, "目前分數 多 / 空", gray)
+    f_cell(1, 9, str.tostring(buyScore) + " / " + str.tostring(sellScore), color.white)
+    f_cell(2, 9, "門檻 " + str.tostring(minScore), gray)
+    f_cell(0, 10, "止損距離", gray)
+    f_cell(1, 10, "$" + str.tostring(slVal * unitNow, "#.##"), color.white)
+    f_cell(2, 10, "", gray)
