@@ -1,0 +1,300 @@
+//@version=6
+// XAU AMD：吸籌 → 操縱 → 派發（不限時段版）v1
+// A 吸籌：不看時段，用「N 根高低範圍 ≤ ATR × k」且「效率比低」自動找盤整區間
+// M 操縱：價格刺穿區間邊界（掃止損）後收回區間內 = 假突破
+// D 派發：假突破收回後，往區間另一端進場
+// 統計原則（保守）：下一根開盤進場；同一根同時碰到止損和止盈算止損；每筆扣點差；
+//                   附「隨機漫步基準勝率」與「真突破次數」對照，用來判斷 AMD 是否真的有優勢。
+indicator("XAU AMD 吸籌-操縱-派發（不限時段）", shorttitle="XAU-AMD", overlay=true, max_labels_count=500, max_boxes_count=500)
+
+// ───────── A 吸籌 ─────────
+grpA      = "A 吸籌：自動偵測盤整區間"
+accLen    = input.int(20, "盤整根數", minval=5, group=grpA)
+maxRngAtr = input.float(4.0, "區間寬度 ≤ ATR ×", step=0.5, group=grpA)
+maxEr     = input.float(0.30, "效率比 ≤（越小越像盤整）", step=0.05, group=grpA)
+atrLen    = input.int(50, "ATR 週期（用長週期，不被盤整本身壓低）", minval=5, group=grpA)
+boxMaxAge = input.int(120, "區間最多等幾根（沒掃單就作廢）", minval=1, group=grpA)
+
+// ───────── M 操縱 ─────────
+grpM        = "M 操縱：假突破判定"
+minSwp      = input.float(0.10, "最小刺穿深度（ATR ×）", step=0.05, group=grpM)
+maxSwp      = input.float(1.50, "最大刺穿深度（ATR ×，超過視為真突破）", step=0.1, group=grpM)
+reclaimBars = input.int(3, "收在區間外後，幾根內要收回", minval=0, tooltip="0 = 只接受同一根影線刺穿後收回", group=grpM)
+
+// ───────── D 派發 / 出場 ─────────
+grpD    = "D 派發：進出場"
+tpMode  = input.string("區間另一端", "止盈", options=["區間另一端", "R 倍數"], group=grpD)
+tpR     = input.float(2.0, "R 倍數（R 倍數模式用）", step=0.5, group=grpD)
+slBuf   = input.float(0.10, "止損放在掃單極點外（ATR ×）", step=0.05, group=grpD)
+minRR   = input.float(1.0, "最低報酬風險比", step=0.1, group=grpD)
+maxBars = input.int(100, "最多持有根數（時間出場）", minval=1, group=grpD)
+dirMode = input.string("多空都做", "方向", options=["多空都做", "只做多", "只做空"], group=grpD)
+useHtf  = input.bool(false, "大週期方向濾網", group=grpD)
+htf     = input.timeframe("240", "大週期", group=grpD)
+htfLen  = input.int(200, "大週期 EMA", minval=2, group=grpD)
+
+// ───────── 成本與帳戶 ─────────
+grpC      = "成本與帳戶"
+spreadUsd = input.float(0.22, "點差 (USD/盎司)", minval=0, step=0.01, group=grpC)
+balance   = input.float(100, "帳戶本金 (USD)", minval=1, group=grpC)
+riskPct   = input.float(2, "每筆風險 (%)", minval=0.1, step=0.1, group=grpC)
+contract  = input.float(100, "1 手 = 幾盎司", minval=1, group=grpC)
+minLot    = input.float(0.01, "最小手數 / 步進", minval=0.001, group=grpC)
+
+grpSt     = "統計與顯示"
+statStart = input.time(timestamp("2020-01-01T00:00:00"), "統計起始時間", group=grpSt)
+showTbl   = input.bool(true, "顯示統計表", group=grpSt)
+showBox   = input.bool(true, "畫出區間方塊", group=grpSt)
+
+// ═════════ 計算 ═════════
+atr  = ta.atr(atrLen)
+hiN  = ta.highest(high, accLen)
+loN  = ta.lowest(low, accLen)
+path = math.sum(math.abs(close - close[1]), accLen)
+er   = path > 0 ? math.abs(close - close[accLen]) / path : 1.0
+isAcc = (hiN - loN) <= maxRngAtr * atr and er <= maxEr
+
+htfEma   = request.security(syminfo.tickerid, htf, ta.ema(close, htfLen)[1], lookahead=barmerge.lookahead_on)
+htfClose = request.security(syminfo.tickerid, htf, close[1], lookahead=barmerge.lookahead_on)
+allowL = dirMode != "只做空" and (not useHtf or htfClose > htfEma)
+allowS = dirMode != "只做多" and (not useHtf or htfClose < htfEma)
+
+f_lots(float dist) =>
+    perLot = (dist + spreadUsd) * contract
+    raw    = perLot > 0 ? balance * riskPct / 100 / perLot : 0.0
+    math.floor(raw / minLot + 1e-9) * minLot
+
+// ═════════ 狀態 ═════════
+// AMD 狀態：0 找區間 / 1 區間成立等掃單 / 2 已收在區間外，等收回
+var int   st    = 0
+var float bHi   = na
+var float bLo   = na
+var int   bBorn = na
+var int   swDir = 0
+var float swExt = na
+var int   swBar = na
+var box   bx    = na
+
+// 交易
+var int   pend    = 0
+var float pendSl  = na
+var float pendTp  = na
+var int   pos     = 0
+var float entry   = na
+var float slPx    = na
+var float tpPx    = na
+var float risk    = na
+var int   entBar  = na
+var float lots    = 0.0
+var bool  counted = false
+var float p0      = na
+
+// 統計
+var int   nSweep   = 0
+var int   nReclaim = 0
+var int   nBreak   = 0
+var int   nT       = 0
+var int   nWin     = 0
+var float expW     = 0.0
+var float sumR     = 0.0
+var float grossW   = 0.0
+var float grossL   = 0.0
+var float peakR    = 0.0
+var float ddR      = 0.0
+var float sumUsd   = 0.0
+
+colAcc   = color.new(#3b82f6, 85)
+colOk    = color.new(#22c55e, 80)
+colBreak = color.new(#ef4444, 85)
+colOld   = color.new(#6b7280, 90)
+
+if barstate.isconfirmed
+    // ── 1. 進場（上一根訊號，本根開盤）──
+    if pend != 0 and pos == 0
+        valid = pend == 1 ? (open > pendSl and open < pendTp) : (open < pendSl and open > pendTp)
+        if valid
+            pos     := pend
+            entry   := open
+            slPx    := pendSl
+            tpPx    := pendTp
+            risk    := math.abs(open - pendSl)
+            entBar  := bar_index
+            lots    := f_lots(risk)
+            counted := time >= statStart
+            p0      := risk / (risk + math.abs(pendTp - open))
+        pend := 0
+
+    // ── 2. 持倉管理（止損優先）──
+    if pos != 0
+        float  px  = na
+        string why = ""
+        if (pos == 1 ? low <= slPx : high >= slPx)
+            px  := pos == 1 ? math.min(open, slPx) : math.max(open, slPx)
+            why := "SL"
+        else if (pos == 1 ? high >= tpPx : low <= tpPx)
+            px  := pos == 1 ? math.max(open, tpPx) : math.min(open, tpPx)
+            why := "D 完成"
+        else if bar_index - entBar >= maxBars
+            px  := close
+            why := "時間"
+        if not na(px)
+            r = ((px - entry) * pos - spreadUsd) / risk
+            if counted
+                nT     += 1
+                nWin   += r > 0 ? 1 : 0
+                expW   += p0
+                sumR   += r
+                if r > 0
+                    grossW += r
+                else
+                    grossL -= r
+                peakR  := math.max(peakR, sumR)
+                ddR    := math.max(ddR, peakR - sumR)
+                sumUsd += r * risk * lots * contract
+            label.new(bar_index, pos == 1 ? high : low, why + " " + str.tostring(r, "+#.##;-#.##") + "R",
+                 style = pos == 1 ? label.style_label_down : label.style_label_up,
+                 color = r > 0 ? color.new(color.green, 30) : color.new(color.red, 30), textcolor=color.white, size=size.tiny)
+            pos := 0
+
+    // ── 3. AMD 狀態機 ──
+    int  sig     = 0
+    bool changed = false
+    if st != 0 and showBox and not na(bx)
+        box.set_right(bx, bar_index)
+
+    if st == 1
+        if bar_index - bBorn > boxMaxAge
+            st      := 0
+            changed := true
+            if showBox and not na(bx)
+                box.set_bgcolor(bx, colOld)
+        else
+            dnPoke = low < bLo - minSwp * atr and low >= bLo - maxSwp * atr
+            upPoke = high > bHi + minSwp * atr and high <= bHi + maxSwp * atr
+            if dnPoke and close >= bLo
+                nSweep += 1
+                swExt  := low
+                sig    := 1
+            else if upPoke and close <= bHi
+                nSweep += 1
+                swExt  := high
+                sig    := -1
+            else if close < bLo
+                nSweep += 1
+                st     := 2
+                swDir  := -1
+                swExt  := low
+                swBar  := bar_index
+            else if close > bHi
+                nSweep += 1
+                st     := 2
+                swDir  := 1
+                swExt  := high
+                swBar  := bar_index
+    else if st == 2 and bar_index > swBar
+        swExt := swDir == -1 ? math.min(swExt, low) : math.max(swExt, high)
+        tooDeep = swDir == -1 ? swExt < bLo - maxSwp * atr : swExt > bHi + maxSwp * atr
+        if tooDeep or bar_index - swBar > reclaimBars
+            nBreak  += 1
+            st      := 0
+            changed := true
+            if showBox and not na(bx)
+                box.set_bgcolor(bx, colBreak)
+                box.set_text(bx, "真突破")
+        else if swDir == -1 and close > bLo
+            sig := 1
+        else if swDir == 1 and close < bHi
+            sig := -1
+
+    if sig != 0
+        nReclaim += 1
+        st       := 0
+        changed  := true
+        if showBox and not na(bx)
+            box.set_bgcolor(bx, colOk)
+            box.set_text(bx, "A")
+        label.new(bar_index, swExt, "M",
+             style = sig == 1 ? label.style_label_up : label.style_label_down,
+             color = color.new(#f59e0b, 0), textcolor=color.black, size=size.tiny)
+        allowed = sig == 1 ? allowL : allowS
+        if allowed and pos == 0 and pend == 0
+            sl = sig == 1 ? swExt - slBuf * atr : swExt + slBuf * atr
+            tp = tpMode == "區間另一端" ? (sig == 1 ? bHi : bLo) : close + sig * tpR * math.abs(close - sl)
+            slDist = math.abs(close - sl)
+            rr     = slDist > 0 ? (tp - close) * sig / slDist : 0.0
+            if rr >= minRR
+                pend   := sig
+                pendSl := sl
+                pendTp := tp
+                lt  = f_lots(slDist)
+                txt = (sig == 1 ? "AMD 做多" : "AMD 做空") + "\n止損 " + str.tostring(sl, format.mintick) + "\n止盈 " + str.tostring(tp, format.mintick) + "\nRR " + str.tostring(rr, "#.##") + "\n" + (lt > 0 ? str.tostring(lt, "#.##") + " 手" : "0.01 手風險已超過設定")
+                label.new(bar_index, sig == 1 ? low : high, txt,
+                     style = sig == 1 ? label.style_label_up : label.style_label_down,
+                     color = sig == 1 ? color.new(#16a34a, 0) : color.new(#dc2626, 0), textcolor=color.white, size=size.small)
+                alert(syminfo.ticker + " " + str.replace_all(txt, "\n", "｜") + "｜下一根開盤進場", alert.freq_once_per_bar_close)
+
+    // 找新區間（本根剛結束上一個區間時不立刻重開）
+    if st == 0 and not changed and isAcc
+        st    := 1
+        bHi   := hiN
+        bLo   := loN
+        bBorn := bar_index
+        if showBox
+            bx := box.new(bar_index - accLen + 1, bHi, bar_index, bLo, border_color=color.new(#3b82f6, 40), bgcolor=colAcc, text_color=color.white, text_size=size.small)
+
+// ═════════ 繪圖 ═════════
+plot(pos != 0 ? entry : na, "進場", color.new(#38bdf8, 0), 1, plot.style_linebr)
+plot(pos != 0 ? slPx : na, "止損", color.new(#ef4444, 0), 2, plot.style_linebr)
+plot(pos != 0 ? tpPx : na, "止盈", color.new(#22c55e, 0), 2, plot.style_linebr)
+plot(st != 0 ? bHi : na, "區間上緣", color.new(#3b82f6, 30), 1, plot.style_linebr)
+plot(st != 0 ? bLo : na, "區間下緣", color.new(#3b82f6, 30), 1, plot.style_linebr)
+
+// ═════════ 統計表 ═════════
+var table tb = table.new(position.top_right, 3, 11, bgcolor=color.new(#171a20, 5), border_color=#2a2f37, border_width=1, frame_color=#2a2f37, frame_width=1)
+
+f_cell(int c, int r, string s, color col) =>
+    table.cell(tb, c, r, s, text_color=col, text_size=size.small, text_halign = c == 0 ? text.align_left : text.align_right)
+
+f_pct(float x) =>
+    na(x) ? "-" : str.tostring(x * 100, "#.#") + "%"
+
+if showTbl and barstate.islast
+    gray = color.new(#8b929a, 0)
+    wr   = nT > 0 ? float(nWin) / nT : na
+    bw   = nT > 0 ? expW / nT : na
+    avgR = nT > 0 ? sumR / nT : na
+    pf   = grossL > 0 ? grossW / grossL : na
+    fake = nSweep > 0 ? float(nReclaim) / nSweep : na
+    f_cell(0, 0, "AMD 統計", gray)
+    f_cell(1, 0, "實際", gray)
+    f_cell(2, 0, "對照", gray)
+    f_cell(0, 1, "刺穿區間次數", gray)
+    f_cell(1, 1, str.tostring(nSweep), color.white)
+    f_cell(2, 1, "", gray)
+    f_cell(0, 2, "收回（M 假突破）", gray)
+    f_cell(1, 2, str.tostring(nReclaim) + "（" + f_pct(fake) + "）", color.white)
+    f_cell(2, 2, "真突破 " + str.tostring(nBreak), gray)
+    f_cell(0, 3, "交易筆數", gray)
+    f_cell(1, 3, str.tostring(nT), nT >= 100 ? color.white : color.orange)
+    f_cell(2, 3, nT >= 100 ? "" : "樣本 < 100", color.orange)
+    f_cell(0, 4, "勝率", gray)
+    f_cell(1, 4, f_pct(wr), wr > bw ? color.green : color.red)
+    f_cell(2, 4, "隨機 " + f_pct(bw), gray)
+    f_cell(0, 5, "★ 平均每筆（含點差）", color.white)
+    f_cell(1, 5, na(avgR) ? "-" : str.tostring(avgR, "+#.###;-#.###") + "R", avgR > 0 ? color.green : color.red)
+    f_cell(2, 5, "0R", gray)
+    f_cell(0, 6, "獲利因子", gray)
+    f_cell(1, 6, na(pf) ? "-" : str.tostring(pf, "#.##"), pf > 1 ? color.green : color.red)
+    f_cell(2, 6, "1.00", gray)
+    f_cell(0, 7, "累積 / 最大回撤", gray)
+    f_cell(1, 7, str.tostring(sumR, "+#.#;-#.#") + "R / " + str.tostring(ddR, "#.#") + "R", sumR > 0 ? color.green : color.red)
+    f_cell(2, 7, "", gray)
+    f_cell(0, 8, "累積 USD（依本金手數）", gray)
+    f_cell(1, 8, str.tostring(sumUsd, "+#.##;-#.##"), sumUsd > 0 ? color.green : color.red)
+    f_cell(2, 8, "", gray)
+    f_cell(0, 9, "目前狀態", gray)
+    f_cell(1, 9, st == 0 ? "找區間" : st == 1 ? "A 吸籌中" : "M 已刺穿，等收回", st == 0 ? gray : color.yellow)
+    f_cell(2, 9, "", gray)
+    f_cell(0, 10, "ATR(" + str.tostring(atrLen) + ")", gray)
+    f_cell(1, 10, "$" + str.tostring(atr, "#.##"), color.white)
+    f_cell(2, 10, "", gray)
