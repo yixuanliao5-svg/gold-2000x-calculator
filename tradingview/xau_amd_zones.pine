@@ -1,0 +1,270 @@
+//@version=6
+// AMD 區域標示 v2（任何商品；預設參數針對日線 / 週線）
+// 圖示：
+//   橘色框 + 上下實線 = A 吸籌（盤整區間，實線一路延伸到 D 結束）
+//   藍色框 + 「獵取流動性」標籤 = M 操縱（刺穿區間掃止損後收回）
+//   紅 / 綠大框 = D 派發（從區間邊界到走勢極點）
+//   粉色小框 = D 起點回測區（收回那根 K 的實體）
+// 只用已收盤 K 判斷，不重繪。
+indicator("AMD 區域標示（通用）", shorttitle="AMD-Zones", overlay=true, max_boxes_count=500, max_labels_count=500, max_lines_count=500)
+
+// ───────── 參數 ─────────
+grpP   = "週期預設"
+preset = input.string("自動", "參數", options=["自動", "自訂"], tooltip="自動：週線 8 根盤整 / ATR 26；日線 15 根 / ATR 50；其他週期用下方自訂值", group=grpP)
+
+grpA      = "A 吸籌"
+accLenIn  = input.int(20, "盤整根數（自訂）", minval=3, group=grpA)
+atrLenIn  = input.int(50, "ATR 週期（自訂）", minval=5, group=grpA)
+maxRngAtr = input.float(4.0, "區間寬度 ≤ ATR ×", step=0.5, group=grpA)
+maxEr     = input.float(0.30, "效率比 ≤", step=0.05, group=grpA)
+boxMaxAge = input.int(60, "區間最多等幾根", minval=1, group=grpA)
+
+grpM        = "M 獵取流動性"
+minSwp      = input.float(0.10, "最小刺穿深度（ATR ×）", step=0.05, group=grpM)
+maxSwp      = input.float(1.50, "最大刺穿深度（ATR ×，個股跳空建議 2.0）", step=0.1, group=grpM)
+reclaimBars = input.int(3, "收在外面後幾根內要收回", minval=0, group=grpM)
+
+grpD     = "D 派發"
+dMaxBars = input.int(30, "D 最多追蹤幾根", minval=1, group=grpD)
+dExt     = input.float(0.0, "目標 = 區間另一端再延伸（區間寬 ×）", step=0.25, group=grpD)
+
+grpS     = "樣式"
+cAcc     = input.color(color.new(#f59e0b, 70), "A 吸籌", group=grpS)
+cSwp     = input.color(color.new(#3b82f6, 55), "M 獵取流動性", group=grpS)
+cBull    = input.color(color.new(#22c55e, 75), "D 派發（向上）", group=grpS)
+cBear    = input.color(color.new(#ef4444, 75), "D 派發（向下）", group=grpS)
+cOb      = input.color(color.new(#ec4899, 55), "D 起點回測區", group=grpS)
+lnWidth  = input.int(2, "區間線粗細", minval=1, maxval=4, group=grpS)
+lblSzIn  = input.string("normal", "標籤大小", options=["small", "normal", "large"], group=grpS)
+showLbl  = input.bool(true, "顯示文字標籤", group=grpS)
+showOb   = input.bool(true, "顯示 D 起點回測區", group=grpS)
+obBars   = input.int(8, "回測區延伸根數", minval=1, group=grpS)
+hideFail = input.bool(true, "隱藏沒成形的區間（作廢 / 真突破）", group=grpS)
+hideDBad = input.bool(false, "隱藏失敗的 AMD", group=grpS)
+showTbl  = input.bool(false, "顯示統計表", group=grpS)
+
+isW    = timeframe.isweekly or timeframe.ismonthly
+isD    = timeframe.isdaily
+accLen = preset == "自動" ? (isW ? 8 : isD ? 15 : accLenIn) : accLenIn
+atrLen = preset == "自動" ? (isW ? 26 : isD ? 50 : atrLenIn) : atrLenIn
+lblSz  = lblSzIn == "small" ? size.small : lblSzIn == "large" ? size.large : size.normal
+lnCol  = chart.fg_color
+
+f_solid(color c) =>
+    color.new(c, 0)
+
+// ───────── 計算 ─────────
+atr  = ta.atr(atrLen)
+hiN  = ta.highest(high, accLen)
+loN  = ta.lowest(low, accLen)
+path = math.sum(math.abs(close - close[1]), accLen)
+er   = path > 0 ? math.abs(close - close[accLen]) / path : 1.0
+isAcc = (hiN - loN) <= maxRngAtr * atr and er <= maxEr
+
+// ───────── 狀態 ─────────
+// st：0 找區間 / 1 A 成立 / 2 已收在外面，等收回
+var int   st     = 0
+var float bHi    = na
+var float bLo    = na
+var int   bBorn  = na
+var int   swDir  = 0
+var float swExt  = na
+var int   mStart = na
+var box   aBox   = na
+var line  hiLn   = na
+var line  loLn   = na
+var bool  lnLive = false
+
+var int   dDir   = 0
+var int   dStart = na
+var float dTgt   = na
+var float dInv   = na
+var float dHi    = na
+var float dLo    = na
+var box   dBox   = na
+var box   mBox   = na
+var box   obBox  = na
+var label mLbl   = na
+
+var int nA     = 0
+var int nM     = 0
+var int nBreak = 0
+var int nDok   = 0
+var int nDfail = 0
+var int nDto   = 0
+
+f_killA() =>
+    box.delete(aBox)
+    line.delete(hiLn)
+    line.delete(loLn)
+
+f_killAMD() =>
+    box.delete(aBox)
+    line.delete(hiLn)
+    line.delete(loLn)
+    box.delete(mBox)
+    box.delete(obBox)
+    box.delete(dBox)
+    label.delete(mLbl)
+
+f_endD(string txt, bool bad) =>
+    if bad and hideDBad
+        f_killAMD()
+    else
+        if bad
+            box.set_bgcolor(dBox, color.new(#6b7280, 82))
+            box.set_border_color(dBox, color.new(#6b7280, 40))
+        if showLbl
+            box.set_text(dBox, txt)
+
+if barstate.isconfirmed
+    // ── D 追蹤 ──
+    if dDir != 0 and bar_index > dStart
+        dHi := math.max(dHi, high)
+        dLo := math.min(dLo, low)
+        box.set_right(dBox, bar_index)
+        if dDir == 1
+            box.set_top(dBox, dHi)
+        else
+            box.set_bottom(dBox, dLo)
+        hitT = dDir == 1 ? high >= dTgt : low <= dTgt
+        hitI = dDir == 1 ? low <= dInv : high >= dInv
+        if hitI
+            nDfail += 1
+            f_endD("派發失敗 ✗", true)
+            dDir   := 0
+            lnLive := false
+        else if hitT
+            nDok += 1
+            f_endD("派發 D ✓", false)
+            dDir   := 0
+            lnLive := false
+        else if bar_index - dStart >= dMaxBars
+            nDto += 1
+            f_endD("派發 D（逾時）", false)
+            dDir   := 0
+            lnLive := false
+
+    // ── A / M ──
+    int  sig     = 0
+    bool changed = false
+    if st == 1
+        box.set_right(aBox, bar_index)
+
+    if st == 1
+        if bar_index - bBorn > boxMaxAge
+            st      := 0
+            changed := true
+            lnLive  := false
+            if hideFail
+                f_killA()
+            else
+                box.set_bgcolor(aBox, color.new(#6b7280, 85))
+        else
+            dnPoke = low < bLo - minSwp * atr and low >= bLo - maxSwp * atr
+            upPoke = high > bHi + minSwp * atr and high <= bHi + maxSwp * atr
+            if dnPoke and close >= bLo
+                swExt  := low
+                mStart := bar_index
+                sig    := 1
+            else if upPoke and close <= bHi
+                swExt  := high
+                mStart := bar_index
+                sig    := -1
+            else if close < bLo
+                st     := 2
+                swDir  := -1
+                swExt  := low
+                mStart := bar_index
+            else if close > bHi
+                st     := 2
+                swDir  := 1
+                swExt  := high
+                mStart := bar_index
+            if mStart == bar_index
+                box.set_right(aBox, math.max(bar_index - 1, bBorn))
+    else if st == 2 and bar_index > mStart
+        swExt := swDir == -1 ? math.min(swExt, low) : math.max(swExt, high)
+        tooDeep = swDir == -1 ? swExt < bLo - maxSwp * atr : swExt > bHi + maxSwp * atr
+        if tooDeep or bar_index - mStart > reclaimBars
+            nBreak  += 1
+            st      := 0
+            changed := true
+            lnLive  := false
+            if hideFail
+                f_killA()
+            else
+                box.set_right(aBox, bar_index)
+                box.set_bgcolor(aBox, color.new(#ef4444, 90))
+                box.set_text(aBox, "真突破")
+        else if swDir == -1 and close > bLo
+            sig := 1
+        else if swDir == 1 and close < bHi
+            sig := -1
+
+    // ── M 成立 → 畫 M、開始 D ──
+    if sig != 0
+        nM      += 1
+        st      := 0
+        changed := true
+        if dDir != 0
+            nDto += 1
+            f_endD("派發 D（中斷）", false)
+        // M：獵取流動性
+        mTop = sig == 1 ? bLo : swExt
+        mBot = sig == 1 ? swExt : bHi
+        mBox := box.new(mStart, mTop, bar_index, mBot, border_color=f_solid(cSwp), border_width=2, bgcolor=cSwp)
+        mMid = mStart + int(math.floor((bar_index - mStart) / 2))
+        mLbl := showLbl ? label.new(mMid, swExt, "獵取流動性", style = sig == 1 ? label.style_label_up : label.style_label_down, color=f_solid(cSwp), textcolor=color.white, size=lblSz) : na
+        // D：派發
+        rng    = bHi - bLo
+        dDir   := sig
+        dStart := bar_index
+        dTgt   := sig == 1 ? bHi + dExt * rng : bLo - dExt * rng
+        dInv   := swExt
+        dHi    := math.max(high, bHi)
+        dLo    := math.min(low, bLo)
+        cD     = sig == 1 ? cBull : cBear
+        dBox   := box.new(bar_index, sig == 1 ? dHi : bHi, bar_index, sig == 1 ? bLo : dLo,
+             border_color=color.new(f_solid(cD), 50), border_width=1, bgcolor=cD,
+             text=showLbl ? "派發 D" : "", text_color=f_solid(cD), text_size=lblSz,
+             text_valign = sig == 1 ? text.align_top : text.align_bottom)
+        // D 起點回測區：收回那根 K 的實體
+        obBox := showOb ? box.new(bar_index, math.max(open, close), bar_index + obBars, math.min(open, close), border_width=0, bgcolor=cOb) : na
+        lnLive := true
+
+    // ── 區間線延伸到 D 結束 ──
+    if lnLive
+        line.set_x2(hiLn, bar_index)
+        line.set_x2(loLn, bar_index)
+
+    // ── 新 A ──
+    if st == 0 and not changed and isAcc and dDir == 0
+        st     := 1
+        bHi    := hiN
+        bLo    := loN
+        bBorn  := bar_index
+        nA     += 1
+        aL      = bar_index - accLen + 1
+        aBox   := box.new(aL, bHi, bar_index, bLo, border_width=0, bgcolor=cAcc,
+             text=showLbl ? "吸籌 A" : "", text_color=f_solid(cAcc), text_size=lblSz,
+             text_halign=text.align_left, text_valign=text.align_top)
+        hiLn   := line.new(aL, bHi, bar_index, bHi, color=lnCol, width=lnWidth)
+        loLn   := line.new(aL, bLo, bar_index, bLo, color=lnCol, width=lnWidth)
+        lnLive := true
+
+// ───────── 統計（預設關閉）─────────
+var table tb = table.new(position.bottom_right, 2, 7, bgcolor=color.new(#171a20, 5), border_color=#2a2f37, border_width=1, frame_color=#2a2f37, frame_width=1)
+f_row(int r, string k, string v, color c) =>
+    table.cell(tb, 0, r, k, text_color=color.new(#8b929a, 0), text_size=size.small, text_halign=text.align_left)
+    table.cell(tb, 1, r, v, text_color=c, text_size=size.small, text_halign=text.align_right)
+
+if showTbl and barstate.islast
+    dDone = nDok + nDfail + nDto
+    f_row(0, "週期 / 盤整根數", timeframe.period + " / " + str.tostring(accLen), color.white)
+    f_row(1, "A 吸籌區間", str.tostring(nA), color.white)
+    f_row(2, "M 獵取流動性", str.tostring(nM), color.blue)
+    f_row(3, "真突破（沒收回）", str.tostring(nBreak), color.red)
+    f_row(4, "D 完成", str.tostring(nDok) + (dDone > 0 ? "（" + str.tostring(float(nDok) / dDone * 100, "#.#") + "%）" : ""), color.green)
+    f_row(5, "D 失敗 / 逾時", str.tostring(nDfail) + " / " + str.tostring(nDto), color.red)
+    f_row(6, "目前", st == 1 ? "A 吸籌中" : st == 2 ? "刺穿中，等收回" : dDir != 0 ? "D 進行中" : "找區間", color.yellow)

@@ -1,0 +1,534 @@
+//@version=6
+// CRT 狙擊（多週期）v1 — 仿圖面配置的 Candle Range Theory 指標，任何商品可用
+// 一組 CRT = 3 根大週期 K：
+//   第 1 根：區間 K（高 / 低 = CRT 區間）
+//   第 2 根：掃單 K（刺破第 1 根高或低，收回區間內）→ 在小週期等確認後進場
+//   第 3 根：擴張 K（往第 1 根另一端走）→ 最多持有到第 3 根收盤（可調）
+// 進場確認（小週期）：CSD（收盤突破掃單前下跌段的起點）、FVG、iFVG，可分別設為必要條件
+// 出場：TP1 = 區間 50%、TP2 = 區間另一端、TP3 = 再延伸；三段分批，TP1 後止損移保本
+// 只在 K 棒收盤判斷，不重繪；統計含成本
+indicator("CRT 狙擊（多週期）", shorttitle="CRT-Sniper", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// ───────── 週期 ─────────
+grpT = "大週期（必須大於圖表週期）"
+use1 = input.bool(true, "啟用", inline="t1", group=grpT)
+tf1  = input.timeframe("60", "", inline="t1", group=grpT)
+use2 = input.bool(true, "啟用", inline="t2", group=grpT)
+tf2  = input.timeframe("240", "", inline="t2", group=grpT)
+use3 = input.bool(true, "啟用", inline="t3", group=grpT)
+tf3  = input.timeframe("D", "", inline="t3", group=grpT)
+
+// ───────── 進場確認 ─────────
+grpC    = "進場確認（掃單後、收回區間時）"
+reqCsd  = input.bool(true, "需要 CSD", tooltip="收盤突破掃單前那段反向 K 的起點（開盤價）", group=grpC)
+reqFvg  = input.bool(true, "需要 FVG（順向缺口）", group=grpC)
+reqIfvg = input.bool(false, "需要 iFVG（反向缺口被收復）", group=grpC)
+minSwp  = input.float(0.0, "最小掃單深度（ATR ×）", step=0.05, group=grpC)
+atrLen  = input.int(14, "ATR 週期", minval=1, group=grpC)
+
+// ───────── 出場 ─────────
+grpX     = "出場"
+slBuf    = input.float(0.10, "止損放在掃單極點外（ATR ×）", step=0.05, group=grpX)
+tp3Ext   = input.float(0.5, "TP3 = 區間另一端再延伸（區間寬 ×）", step=0.25, group=grpX)
+minRR    = input.float(1.0, "TP2 最低報酬風險比", step=0.1, group=grpX)
+w1       = input.float(33, "TP1 平倉 %", minval=0, maxval=100, group=grpX)
+w2       = input.float(33, "TP2 平倉 %（剩下留給 TP3）", minval=0, maxval=100, group=grpX)
+beAfter1 = input.bool(true, "TP1 後止損移到進場價", group=grpX)
+maxHtf   = input.int(2, "最多持有幾根大週期 K（2 = 到第 3 根收盤）", minval=1, group=grpX)
+costPct  = input.float(0.01, "成本：點差 + 手續費（價格 %）", step=0.005, tooltip="黃金 0.22 / 4400 ≈ 0.005%；加密幣合約 taker 來回約 0.05–0.1%", group=grpX)
+
+// ───────── 顯示 ─────────
+grpV      = "顯示"
+showHtf   = input.bool(true, "右側畫出大週期 K 線", group=grpV)
+htfN      = input.int(4, "每個週期畫幾根", minval=2, maxval=8, group=grpV)
+cUp       = input.color(color.new(#e5e7eb, 0), "大週期陽線", group=grpV)
+cDn       = input.color(color.new(#22d3ee, 0), "大週期陰線", group=grpV)
+showRng   = input.bool(true, "畫出目前 CRT 區間高低", group=grpV)
+showCd    = input.bool(true, "顯示第一個週期的收盤倒數", group=grpV)
+showTbl   = input.bool(true, "顯示表格", group=grpV)
+showOb    = input.bool(true, "OB：進場前最後一根反向 K（推測規則）", group=grpV)
+obExt     = input.int(15, "OB 延伸根數", minval=1, group=grpV)
+showOte   = input.bool(true, "OTE：掃單那段走勢 0.62–0.79 回撤區（推測規則）", group=grpV)
+oteBars   = input.int(15, "OTE 延伸根數", minval=1, group=grpV)
+showFib   = input.bool(true, "Fibo EL 帶：上一根大週期 K 的極端區（推測規則）", group=grpV)
+fibDepth  = input.float(0.21, "Fibo EL 帶厚度（區間寬 ×，0.21 = 0.79–1.0）", step=0.01, group=grpV)
+statStart = input.time(timestamp("2020-01-01T00:00:00"), "統計起始時間", group=grpV)
+
+w1f = w1 / 100
+w2f = math.min(w2 / 100, 1 - w1f)
+
+// ───────── 小週期特徵 ─────────
+atr = ta.atr(atrLen)
+
+bullFvg = low > high[2]
+bearFvg = high < low[2]
+
+var float bearFvgTop = na   // 最近一個空方缺口上緣（被向上收復 = 多方 iFVG）
+var float bullFvgBot = na   // 最近一個多方缺口下緣（被向下跌破 = 空方 iFVG）
+bullIfvg = not na(bearFvgTop) and close > bearFvgTop
+bearIfvg = not na(bullFvgBot) and close < bullFvgBot
+if bullIfvg
+    bearFvgTop := na
+if bearIfvg
+    bullFvgBot := na
+if bearFvg
+    bearFvgTop := low[2]
+if bullFvg
+    bullFvgBot := high[2]
+
+// 連續反向 K 的起點（CSD 用）
+var float downRunOpen = na
+var float upRunOpen   = na
+if close < open and not (close[1] < open[1])
+    downRunOpen := open
+if close > open and not (close[1] > open[1])
+    upRunOpen := open
+
+// ───────── 型別 ─────────
+type CRT
+    string tf
+    string nm
+    bool   act     = false
+    float  cO
+    float  cH
+    float  cL
+    float  cC
+    int    cStart
+    float  pH
+    float  pL
+    int    arm     = 0
+    float  swExt
+    float  legExt
+    float  csdLvl
+    bool   gFvg    = false
+    bool   gIfvg   = false
+    bool   gCsd    = false
+    bool   used    = false
+    int    pos     = 0
+    float  entry
+    float  sl
+    float  stop
+    float  t1
+    float  t2
+    float  t3
+    float  rr
+    float  cost
+    float  rem     = 0.0
+    float  realR   = 0.0
+    int    stage   = 0
+    int    entBar
+    int    htfCnt  = 0
+    bool   counted = false
+    box    gBox
+    box    rBox
+    line   lT1
+    line   lT2
+    line   lT3
+    line   lSl
+    label  bT1
+    label  bT2
+    label  bT3
+    label  bSl
+    int    nL      = 0
+    int    nS      = 0
+    int    nT      = 0
+    int    nWin    = 0
+    float  sumR    = 0.0
+    string lastT    = "-"
+    string lastDir  = "-"
+    string lastCond = "-"
+    string lastRes  = "-"
+    array<float> ho
+    array<float> hh
+    array<float> hl
+    array<float> hc
+    array<box>   pb
+    array<line>  pw
+    line   rH
+    line   rL
+    label  rHl
+    label  rLl
+    label  tag
+    box    fb
+
+f_nm(simple string t) =>
+    s = timeframe.in_seconds(t)
+    s >= 604800 ? "W" : s >= 86400 ? "D" : s >= 3600 ? str.tostring(math.round(s / 3600)) + "H" : str.tostring(math.round(s / 60)) + "m"
+
+f_new(simple string t, bool u) =>
+    CRT.new(tf=t, nm=f_nm(t), act = u and timeframe.in_seconds(t) > timeframe.in_seconds(),
+         ho=array.new<float>(), hh=array.new<float>(), hl=array.new<float>(), hc=array.new<float>(),
+         pb=array.new<box>(), pw=array.new<line>())
+
+// ───────── 方法 ─────────
+method roll(CRT c) =>
+    if not na(c.cO)
+        c.pH := c.cH
+        c.pL := c.cL
+        c.ho.push(c.cO)
+        c.hh.push(c.cH)
+        c.hl.push(c.cL)
+        c.hc.push(c.cC)
+        if c.ho.size() > 10
+            c.ho.shift()
+            c.hh.shift()
+            c.hl.shift()
+            c.hc.shift()
+    c.cO     := open
+    c.cH     := high
+    c.cL     := low
+    c.cC     := close
+    c.cStart := bar_index
+    c.arm    := 0
+    c.used   := false
+    c.gFvg   := false
+    c.gIfvg  := false
+    c.gCsd   := false
+    if c.pos != 0
+        c.htfCnt += 1
+
+method extend(CRT c) =>
+    c.cH := math.max(c.cH, high)
+    c.cL := math.min(c.cL, low)
+    c.cC := close
+
+method lvl(CRT c, float y, color col, string txt) =>
+    [line.new(bar_index, y, bar_index + 6, y, color=col, width=1), label.new(bar_index + 7, y, c.nm + " " + txt, style=label.style_none, textcolor=col, size=size.small)]
+
+method close_trade(CRT c, string res) =>
+    r = c.realR - c.cost / math.abs(c.entry - c.sl)
+    if c.counted
+        c.nT   += 1
+        c.nWin += r > 0 ? 1 : 0
+        c.sumR += r
+    c.lastRes := res
+    box.set_right(c.gBox, bar_index)
+    box.set_right(c.rBox, bar_index)
+    line.delete(c.lT1)
+    line.delete(c.lT2)
+    line.delete(c.lT3)
+    line.delete(c.lSl)
+    label.delete(c.bT1)
+    label.delete(c.bT2)
+    label.delete(c.bT3)
+    label.delete(c.bSl)
+    c.pos := 0
+
+method manage(CRT c) =>
+    if c.pos != 0 and bar_index > c.entBar
+        risk = math.abs(c.entry - c.sl)
+        box.set_right(c.gBox, bar_index)
+        box.set_right(c.rBox, bar_index)
+        for ln in array.from(c.lT1, c.lT2, c.lT3, c.lSl)
+            line.set_x2(ln, bar_index + 6)
+        for lb in array.from(c.bT1, c.bT2, c.bT3, c.bSl)
+            label.set_x(lb, bar_index + 7)
+        bool   done = false
+        string res  = ""
+        if (c.pos == 1 ? low <= c.stop : high >= c.stop)
+            px = c.pos == 1 ? math.min(open, c.stop) : math.max(open, c.stop)
+            c.realR += c.rem * (px - c.entry) * c.pos / risk
+            c.rem   := 0.0
+            done    := true
+            res     := c.stage == 0 ? "SL ✗" : "TP" + str.tostring(c.stage) + " ✓"
+        else
+            if c.stage < 1 and (c.pos == 1 ? high >= c.t1 : low <= c.t1)
+                c.realR += w1f * (c.t1 - c.entry) * c.pos / risk
+                c.rem   -= w1f
+                c.stage := 1
+                if beAfter1
+                    c.stop := c.entry
+                    label.set_y(c.bSl, c.entry)
+                    line.set_y1(c.lSl, c.entry)
+                    line.set_y2(c.lSl, c.entry)
+                    label.set_text(c.bSl, c.nm + " BE")
+            if c.stage == 1 and (c.pos == 1 ? high >= c.t2 : low <= c.t2)
+                c.realR += w2f * (c.t2 - c.entry) * c.pos / risk
+                c.rem   -= w2f
+                c.stage := 2
+            if c.stage == 2 and (c.pos == 1 ? high >= c.t3 : low <= c.t3)
+                c.realR += c.rem * (c.t3 - c.entry) * c.pos / risk
+                c.rem   := 0.0
+                c.stage := 3
+                done    := true
+                res     := "TP3 ✓"
+            if not done and c.rem <= 1e-9
+                done := true
+                res  := "TP" + str.tostring(c.stage) + " ✓"
+            if not done and c.htfCnt >= maxHtf
+                c.realR += c.rem * (close - c.entry) * c.pos / risk
+                c.rem   := 0.0
+                done    := true
+                res     := c.stage == 0 ? "時間出場" : "TP" + str.tostring(c.stage) + " ✓"
+        if done
+            c.close_trade(res)
+
+method enter(CRT c, int d) =>
+    c.used := true
+    rng  = c.pH - c.pL
+    e    = close
+    sl   = d == 1 ? c.swExt - slBuf * atr : c.swExt + slBuf * atr
+    t1   = (c.pH + c.pL) / 2
+    t2   = d == 1 ? c.pH : c.pL
+    t3   = d == 1 ? c.pH + tp3Ext * rng : c.pL - tp3Ext * rng
+    risk = math.abs(e - sl)
+    rr   = risk > 0 ? (t2 - e) * d / risk : 0.0
+    if rr >= minRR and (t1 - e) * d > 0
+        c.pos     := d
+        c.entry   := e
+        c.sl      := sl
+        c.stop    := sl
+        c.t1      := t1
+        c.t2      := t2
+        c.t3      := t3
+        c.rr      := rr
+        c.cost    := e * costPct / 100
+        c.rem     := 1.0
+        c.realR   := 0.0
+        c.stage   := 0
+        c.entBar  := bar_index
+        c.htfCnt  := 0
+        c.counted := time >= statStart
+        string cond = ""
+        if c.gFvg
+            cond += "FVG"
+        if c.gIfvg
+            cond += (cond == "" ? "" : "+") + "iFVG"
+        if c.gCsd
+            cond += (cond == "" ? "" : "+") + "CSD"
+        cond := cond == "" ? "收回區間" : cond
+        c.gBox := box.new(bar_index, d == 1 ? t2 : e, bar_index, d == 1 ? e : t2, border_width=0, bgcolor=color.new(#10b981, 82),
+             text=c.nm + " | " + str.tostring(rr, "#.#") + " RR", text_color=color.new(#34d399, 0), text_size=size.small,
+             text_valign = d == 1 ? text.align_top : text.align_bottom)
+        c.rBox := box.new(bar_index, d == 1 ? e : sl, bar_index, d == 1 ? sl : e, border_width=0, bgcolor=color.new(#ef4444, 80))
+        [a1, b1] = c.lvl(t1, color.new(#34d399, 0), "TP1")
+        [a2, b2] = c.lvl(t2, color.new(#34d399, 0), "TP2")
+        [a3, b3] = c.lvl(t3, color.new(#34d399, 0), "TP3")
+        [a4, b4] = c.lvl(sl, color.new(#f87171, 0), "SL")
+        c.lT1 := a1
+        c.bT1 := b1
+        c.lT2 := a2
+        c.bT2 := b2
+        c.lT3 := a3
+        c.bT3 := b3
+        c.lSl := a4
+        c.bSl := b4
+        // OTE：從掃單極點到目前極點這段走勢的 0.62–0.79 回撤
+        if showOte
+            hiL  = d == 1 ? c.legExt : c.swExt
+            loL  = d == 1 ? c.swExt : c.legExt
+            rngL = hiL - loL
+            if rngL > 0
+                z1  = d == 1 ? hiL - 0.62 * rngL : loL + 0.62 * rngL
+                z2  = d == 1 ? hiL - 0.79 * rngL : loL + 0.79 * rngL
+                zm  = d == 1 ? hiL - 0.705 * rngL : loL + 0.705 * rngL
+                box.new(bar_index, math.max(z1, z2), bar_index + oteBars, math.min(z1, z2), border_color=color.new(#f59e0b, 40), border_width=1,
+                     bgcolor=color.new(#f59e0b, 78), text=c.nm + " OTE", text_color=color.new(#fbbf24, 0), text_size=size.small)
+                line.new(bar_index, zm, bar_index + oteBars, zm, color=color.new(#fbbf24, 20), style=line.style_dashed)
+        // OB：進場前 10 根內最後一根反向 K
+        if showOb
+            float obH = na
+            float obL = na
+            int   obX = na
+            for i = 0 to 10
+                if (d == 1 and close[i] < open[i]) or (d == -1 and close[i] > open[i])
+                    obH := high[i]
+                    obL := low[i]
+                    obX := bar_index - i
+                    break
+            if not na(obH)
+                box.new(obX, obH, obX + obExt, obL, border_width=0, bgcolor=color.new(#a855f7, 55),
+                     text="OB", text_color=color.new(#f3e8ff, 0), text_size=size.small, text_halign=text.align_right)
+        if d == 1
+            c.nL += 1
+        else
+            c.nS += 1
+        c.lastT    := str.format_time(time, "MM-dd HH:mm", syminfo.timezone)
+        c.lastDir  := d == 1 ? "▲ 市價做多" : "▼ 市價做空"
+        c.lastCond := cond
+        c.lastRes  := "進行中"
+        label.new(bar_index, d == 1 ? low : high, c.nm + (d == 1 ? " ▲" : " ▼"),
+             style = d == 1 ? label.style_label_up : label.style_label_down,
+             color = d == 1 ? color.new(#10b981, 0) : color.new(#ef4444, 0), textcolor=color.white, size=size.tiny)
+        alert(syminfo.ticker + " " + c.nm + " CRT " + (d == 1 ? "做多" : "做空") + "｜" + cond + "｜進場 " + str.tostring(e, format.mintick) + "｜SL " + str.tostring(sl, format.mintick) + "｜TP1 " + str.tostring(t1, format.mintick) + "｜TP2 " + str.tostring(t2, format.mintick) + "｜TP3 " + str.tostring(t3, format.mintick) + "｜RR " + str.tostring(rr, "#.#"), alert.freq_once_per_bar_close)
+
+method scan(CRT c) =>
+    if c.pos == 0 and not c.used and not na(c.pH)
+        if c.arm == 0
+            if low < c.pL - minSwp * atr
+                c.arm    := 1
+                c.swExt  := low
+                c.legExt := high
+                c.csdLvl := downRunOpen
+            else if high > c.pH + minSwp * atr
+                c.arm    := -1
+                c.swExt  := high
+                c.legExt := low
+                c.csdLvl := upRunOpen
+        else if c.arm == 1 and low < c.swExt
+            // 掃得更深：確認重新計算
+            c.swExt  := low
+            c.legExt := high
+            c.csdLvl := downRunOpen
+            c.gFvg   := false
+            c.gIfvg  := false
+            c.gCsd   := false
+        else if c.arm == -1 and high > c.swExt
+            c.swExt  := high
+            c.legExt := low
+            c.csdLvl := upRunOpen
+            c.gFvg   := false
+            c.gIfvg  := false
+            c.gCsd   := false
+        if c.arm == 1
+            c.legExt := math.max(c.legExt, high)
+            c.gFvg  := c.gFvg or bullFvg
+            c.gIfvg := c.gIfvg or bullIfvg
+            c.gCsd  := c.gCsd or (not na(c.csdLvl) and close > c.csdLvl)
+            if close > c.pL and (not reqCsd or c.gCsd) and (not reqFvg or c.gFvg) and (not reqIfvg or c.gIfvg)
+                c.enter(1)
+        else if c.arm == -1
+            c.legExt := math.min(c.legExt, low)
+            c.gFvg  := c.gFvg or bearFvg
+            c.gIfvg := c.gIfvg or bearIfvg
+            c.gCsd  := c.gCsd or (not na(c.csdLvl) and close < c.csdLvl)
+            if close < c.pH and (not reqCsd or c.gCsd) and (not reqFvg or c.gFvg) and (not reqIfvg or c.gIfvg)
+                c.enter(-1)
+
+method step(CRT c, bool isNew) =>
+    if c.act
+        if isNew
+            c.roll()
+        else if not na(c.cO)
+            c.extend()
+        c.manage()
+        c.scan()
+
+// 右側畫大週期 K 線
+method drawHtf(CRT c, int base) =>
+    for b in c.pb
+        box.delete(b)
+    for l in c.pw
+        line.delete(l)
+    c.pb.clear()
+    c.pw.clear()
+    label.delete(c.tag)
+    n    = c.ho.size()
+    k    = math.min(htfN - 1, n)
+    float top = c.cH
+    for i = 0 to k
+        bool  isCur = i == k
+        float o  = c.cO
+        float h  = c.cH
+        float l  = c.cL
+        float cl = c.cC
+        if not isCur and n > 0
+            idx = math.max(0, math.min(n - 1, n - k + i))
+            o  := c.ho.get(idx)
+            h  := c.hh.get(idx)
+            l  := c.hl.get(idx)
+            cl := c.hc.get(idx)
+        if not na(o)
+            col = cl >= o ? cUp : cDn
+            x   = base + i * 3
+            c.pw.push(line.new(x + 1, h, x + 1, l, color=col, width=1))
+            c.pb.push(box.new(x, math.max(o, cl), x + 2, math.min(o, cl), border_color=col, bgcolor=col))
+            top := math.max(top, h)
+    c.tag := label.new(base + int(k * 3 / 2), top, c.nm, style=label.style_label_down, color=color.new(color.black, 100), textcolor=chart.fg_color, size=size.small)
+
+method drawRange(CRT c) =>
+    box.delete(c.fb)
+    if showFib and not na(c.pH) and c.hc.size() > 0
+        rng  = c.pH - c.pL
+        bear = c.hc.last() < c.ho.last()
+        top  = bear ? c.pH : c.pL + fibDepth * rng
+        bot  = bear ? c.pH - fibDepth * rng : c.pL
+        c.fb := box.new(c.cStart, top, bar_index + 40, bot, border_width=0,
+             bgcolor = bear ? color.new(#7c3aed, 82) : color.new(#4f46e5, 82),
+             text = c.nm + " Fibo EL " + (bear ? "▼" : "▲"), text_color = bear ? color.new(#f87171, 0) : color.new(#34d399, 0), text_size=size.small)
+    line.delete(c.rH)
+    line.delete(c.rL)
+    label.delete(c.rHl)
+    label.delete(c.rLl)
+    if not na(c.pH)
+        c.rH  := line.new(c.cStart, c.pH, bar_index + 6, c.pH, color=color.new(#f472b6, 30), style=line.style_dashed)
+        c.rL  := line.new(c.cStart, c.pL, bar_index + 6, c.pL, color=color.new(#f472b6, 30), style=line.style_dashed)
+        c.rHl := label.new(bar_index + 7, c.pH, c.nm + " CRT H", style=label.style_none, textcolor=color.new(#f472b6, 0), size=size.small)
+        c.rLl := label.new(bar_index + 7, c.pL, c.nm + " CRT L", style=label.style_none, textcolor=color.new(#f472b6, 0), size=size.small)
+
+// ───────── 主流程 ─────────
+var CRT k1 = f_new(tf1, use1)
+var CRT k2 = f_new(tf2, use2)
+var CRT k3 = f_new(tf3, use3)
+
+ch1 = timeframe.change(tf1)
+ch2 = timeframe.change(tf2)
+ch3 = timeframe.change(tf3)
+
+if barstate.isconfirmed
+    k1.step(ch1)
+    k2.step(ch2)
+    k3.step(ch3)
+
+if barstate.islast
+    int gi = 0
+    for c in array.from(k1, k2, k3)
+        if c.act
+            if showHtf
+                c.drawHtf(bar_index + 22 + gi * (htfN * 3 + 6))
+                gi += 1
+            if showRng
+                c.drawRange()
+
+// 收盤倒數
+var label cd = na
+if showCd and barstate.islast
+    label.delete(cd)
+    CRT f = k1.act ? k1 : k2.act ? k2 : k3
+    if f.act
+        tc  = time_close(f.tf)
+        rem = na(tc) ? na : math.max(0, tc - timenow)
+        if not na(rem)
+            hh  = int(rem / 3600000)
+            mm  = int((rem % 3600000) / 60000)
+            ss  = int((rem % 60000) / 1000)
+            txt = f.nm + "\n" + (hh > 0 ? str.tostring(hh) + ":" : "") + str.tostring(mm, "00") + ":" + str.tostring(ss, "00")
+            cd := label.new(bar_index + 12, close, txt, style=label.style_label_left, color=color.new(#065f46, 0), textcolor=color.white, size=size.large)
+
+// ───────── 表格 ─────────
+var table tTop = table.new(position.top_right, 4, 4, bgcolor=color.new(#0b0f14, 10), border_color=#1f2937, border_width=1)
+var table tBot = table.new(position.bottom_right, 7, 4, bgcolor=color.new(#0b0f14, 10), border_color=#1f2937, border_width=1)
+
+f_c(table t, int col, int row, string s, color c) =>
+    table.cell(t, col, row, s, text_color=c, text_size=size.small)
+
+if showTbl and barstate.islast
+    g = color.new(#9ca3af, 0)
+    f_c(tTop, 0, 0, "週期", g)
+    f_c(tTop, 1, 0, "多 Long", g)
+    f_c(tTop, 2, 0, "空 Short", g)
+    f_c(tTop, 3, 0, "狀態", g)
+    f_c(tBot, 0, 0, "週期", g)
+    f_c(tBot, 1, 0, "時間", g)
+    f_c(tBot, 2, 0, "進場方式", g)
+    f_c(tBot, 3, 0, "成立條件", g)
+    f_c(tBot, 4, 0, "TP", g)
+    f_c(tBot, 5, 0, "筆數", g)
+    f_c(tBot, 6, 0, "★ 平均R", g)
+    int row = 1
+    for c in array.from(k1, k2, k3)
+        if c.act
+            st = c.pos == 1 ? "持多" : c.pos == -1 ? "持空" : c.arm == 1 ? "掃低 等確認" : c.arm == -1 ? "掃高 等確認" : c.used ? "本根已用" : "等待"
+            avg = c.nT > 0 ? c.sumR / c.nT : na
+            f_c(tTop, 0, row, c.nm + " CRT", color.white)
+            f_c(tTop, 1, row, str.tostring(c.nL), color.new(#34d399, 0))
+            f_c(tTop, 2, row, str.tostring(c.nS), color.new(#f87171, 0))
+            f_c(tTop, 3, row, st, c.pos != 0 or c.arm != 0 ? color.yellow : g)
+            f_c(tBot, 0, row, c.nm, color.white)
+            f_c(tBot, 1, row, c.lastT, color.white)
+            f_c(tBot, 2, row, c.lastDir, c.lastDir == "-" ? g : str.startswith(c.lastDir, "▲") ? color.new(#34d399, 0) : color.new(#f87171, 0))
+            f_c(tBot, 3, row, c.lastCond, color.white)
+            f_c(tBot, 4, row, c.lastRes, str.contains(c.lastRes, "✓") ? color.new(#34d399, 0) : str.contains(c.lastRes, "✗") ? color.new(#f87171, 0) : g)
+            f_c(tBot, 5, row, str.tostring(c.nT), c.nT >= 100 ? color.white : color.orange)
+            f_c(tBot, 6, row, na(avg) ? "-" : str.tostring(avg, "+#.##;-#.##"), avg > 0 ? color.new(#34d399, 0) : color.new(#f87171, 0))
+            row += 1
