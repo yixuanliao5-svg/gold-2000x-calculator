@@ -29,6 +29,23 @@ reclaimN = input.int(3, "幾根內要收回", minval=0, group=grpL)
 reqCsd   = input.bool(true, "收回時還要 CSD（收盤突破回調段起點）", group=grpL)
 atrLen   = input.int(14, "ATR 週期", minval=1, group=grpL)
 
+// ───────── 辨識：MACD / RSI / OTE ─────────
+grpI     = "辨識條件（關閉 / 標示 = 只記錄不影響交易 / 必要 = 不符合就不做）"
+modeM    = input.string("標示", "MACD", options=["關閉", "標示", "必要"], group=grpI)
+mFast    = input.int(12, "MACD 快線", minval=1, group=grpI)
+mSlow    = input.int(26, "MACD 慢線", minval=2, group=grpI)
+mSig     = input.int(9, "MACD 訊號線", minval=1, group=grpI)
+modeR    = input.string("標示", "RSI", options=["關閉", "標示", "必要"], group=grpI)
+rsiLen   = input.int(14, "RSI 週期", minval=2, group=grpI)
+rsiPullL = input.float(40, "做多：回調時 RSI 曾 ≤", group=grpI)
+rsiPullS = input.float(60, "做空：反彈時 RSI 曾 ≥", group=grpI)
+rsiLook  = input.int(10, "RSI 回看根數", minval=1, group=grpI)
+modeO    = input.string("標示", "OTE", options=["關閉", "標示", "必要"], group=grpI)
+oteLen   = input.int(60, "OTE 波段回看根數", minval=10, group=grpI)
+oteA     = input.float(0.62, "OTE 下緣（回撤比例）", step=0.01, group=grpI)
+oteB     = input.float(0.79, "OTE 上緣（回撤比例）", step=0.01, group=grpI)
+showOte  = input.bool(true, "在圖上畫 OTE 區", group=grpI)
+
 // ───────── 出場 ─────────
 grpX    = "出場"
 slBuf   = input.float(0.1, "止損放在掃單極點外（ATR ×）", step=0.05, group=grpX)
@@ -71,6 +88,16 @@ plot(eF, "圖表快 EMA", color.new(#22c55e, 30))
 plot(eS, "圖表慢 EMA", color.new(#ef4444, 30))
 bgcolor(showBg ? (trendUp ? color.new(#22c55e, 93) : trendDn ? color.new(#ef4444, 93) : na) : na, title="趨勢背景")
 
+// ═════════ 辨識條件 ═════════
+[macdL, macdSg, macdH] = ta.macd(close, mFast, mSlow, mSig)
+macdBull = macdH > macdH[1]            // 柱狀體回升：回調後動能轉回趨勢方向
+macdBear = macdH < macdH[1]
+rsi      = ta.rsi(close, rsiLen)
+rsiBull  = ta.lowest(rsi, rsiLook) <= rsiPullL and rsi > rsiPullL   // 回調夠深、RSI 回升
+rsiBear  = ta.highest(rsi, rsiLook) >= rsiPullS and rsi < rsiPullS
+oteHi    = ta.highest(high, oteLen)[1]
+oteLo    = ta.lowest(low, oteLen)[1]
+
 // 回調段起點（CSD 用）
 var float downRunOpen = na
 var float upRunOpen   = na
@@ -100,6 +127,24 @@ var float armLvl = na
 
 var int   pend   = 0
 var float pendSl = na
+var bool  pM     = false
+var bool  pR     = false
+var bool  pO     = false
+var bool  tM     = false
+var bool  tR     = false
+var bool  tO     = false
+var int   nM1 = 0
+var int   nM0 = 0
+var int   nR1 = 0
+var int   nR0 = 0
+var int   nO1 = 0
+var int   nO0 = 0
+var float sM1 = 0.0
+var float sM0 = 0.0
+var float sR1 = 0.0
+var float sR0 = 0.0
+var float sO1 = 0.0
+var float sO0 = 0.0
 
 var int   pos     = 0
 var float entry   = na
@@ -158,6 +203,9 @@ if barstate.isconfirmed
             lots    := f_lots(risk)
             counted := time >= statStart
             cost    := open * costPct / 100
+            tM      := pM
+            tR      := pR
+            tO      := pO
             gBox := box.new(bar_index, pos == 1 ? tp1 : open, bar_index, pos == 1 ? open : tp1, border_width=0, bgcolor=color.new(#10b981, 82),
                  text=str.tostring(tp1R, "#.#") + "R", text_color=color.new(#34d399, 0), text_size=size.small,
                  text_valign = pos == 1 ? text.align_top : text.align_bottom)
@@ -205,6 +253,24 @@ if barstate.isconfirmed
                 ddR    := math.max(ddR, peakR - sumR)
                 sumUsd += r * risk * lots * contract
                 bestR  := math.max(bestR, r)
+                if tM
+                    nM1 += 1
+                    sM1 += r
+                else
+                    nM0 += 1
+                    sM0 += r
+                if tR
+                    nR1 += 1
+                    sR1 += r
+                else
+                    nR0 += 1
+                    sR0 += r
+                if tO
+                    nO1 += 1
+                    sO1 += r
+                else
+                    nO0 += 1
+                    sO0 += r
             f_done(r, why)
             pos := 0
         else
@@ -282,18 +348,39 @@ if barstate.isconfirmed
             liqHi := na
 
     if sig != 0 and pos == 0 and pend == 0
-        sl  = sig == 1 ? swExt - slBuf * atr : swExt + slBuf * atr
-        pend   := sig
-        pendSl := sl
-        d   = math.abs(close - sl)
-        lt  = f_lots(d)
-        txt = (sig == 1 ? "順勢做多" : "順勢做空") + "\n止損 " + str.tostring(sl, format.mintick) + "（" + str.tostring(d / atr, "#.#") + " ATR）\nTP1 " + str.tostring(tp1R, "#.#") + "R 後移動止損\n" + (lt > 0 ? str.tostring(lt, "#.##") + " 手" : "最小手數風險已超過設定")
+        // 辨識
+        rngO  = oteHi - oteLo
+        retr  = rngO > 0 ? (sig == 1 ? (oteHi - swExt) / rngO : (swExt - oteLo) / rngO) : na
+        okM   = sig == 1 ? macdBull : macdBear
+        okR   = sig == 1 ? rsiBull : rsiBear
+        okO   = not na(retr) and retr >= oteA and retr <= oteB
+        pass  = (modeM != "必要" or okM) and (modeR != "必要" or okR) and (modeO != "必要" or okO)
+        idTxt = (modeM == "關閉" ? "" : "\nMACD " + (okM ? "✓" : "✗")) + (modeR == "關閉" ? "" : "\nRSI " + (okR ? "✓" : "✗") + "（" + str.tostring(rsi, "#") + "）") + (modeO == "關閉" ? "" : "\nOTE " + (okO ? "✓" : "✗") + (na(retr) ? "" : "（回撤 " + str.tostring(retr, "#.##") + "）"))
+        if showOte and modeO != "關閉" and rngO > 0
+            zA = sig == 1 ? oteHi - oteA * rngO : oteLo + oteA * rngO
+            zB = sig == 1 ? oteHi - oteB * rngO : oteLo + oteB * rngO
+            box.new(bar_index - 8, math.max(zA, zB), bar_index + 8, math.min(zA, zB), border_color=color.new(#f59e0b, 40), border_width=1,
+                 bgcolor=color.new(#f59e0b, okO ? 75 : 90), text="OTE", text_color=color.new(#fbbf24, 0), text_size=size.tiny)
         label.new(bar_index, swExt, "掃", style = sig == 1 ? label.style_label_up : label.style_label_down,
              color=color.new(#f59e0b, 0), textcolor=color.black, size=size.tiny)
-        label.new(bar_index, sig == 1 ? low - atr : high + atr, txt,
-             style = sig == 1 ? label.style_label_up : label.style_label_down,
-             color = sig == 1 ? color.new(#16a34a, 0) : color.new(#dc2626, 0), textcolor=color.white, size=size.small, textalign=text.align_left)
-        alert(syminfo.ticker + " " + str.replace_all(txt, "\n", "｜") + "｜下一根開盤進場", alert.freq_once_per_bar_close)
+        if pass
+            sl  = sig == 1 ? swExt - slBuf * atr : swExt + slBuf * atr
+            pend   := sig
+            pendSl := sl
+            pM     := okM
+            pR     := okR
+            pO     := okO
+            d   = math.abs(close - sl)
+            lt  = f_lots(d)
+            txt = (sig == 1 ? "順勢做多" : "順勢做空") + "\n止損 " + str.tostring(sl, format.mintick) + "（" + str.tostring(d / atr, "#.#") + " ATR）\nTP1 " + str.tostring(tp1R, "#.#") + "R 後移動止損\n" + (lt > 0 ? str.tostring(lt, "#.##") + " 手" : "最小手數風險已超過設定") + idTxt
+            label.new(bar_index, sig == 1 ? low - atr : high + atr, txt,
+                 style = sig == 1 ? label.style_label_up : label.style_label_down,
+                 color = sig == 1 ? color.new(#16a34a, 0) : color.new(#dc2626, 0), textcolor=color.white, size=size.small, textalign=text.align_left)
+            alert(syminfo.ticker + " " + str.replace_all(txt, "\n", "｜") + "｜下一根開盤進場", alert.freq_once_per_bar_close)
+        else
+            label.new(bar_index, sig == 1 ? low - atr : high + atr, "略過" + idTxt,
+                 style = sig == 1 ? label.style_label_up : label.style_label_down,
+                 color=color.new(#4b5563, 0), textcolor=color.white, size=size.tiny, textalign=text.align_left)
 
 // ═════════ 繪圖 ═════════
 plot(pos != 0 ? stopPx : na, "止損 / 移動止損", color.new(#ef4444, 0), 2, plot.style_linebr)
@@ -301,10 +388,17 @@ plot(pos != 0 and not hit1 ? tp1 : na, "TP1", color.new(#22c55e, 0), 1, plot.sty
 plot(pos != 0 ? entry : na, "進場", color.new(#38bdf8, 0), 1, plot.style_linebr)
 
 // ═════════ 統計表 ═════════
-var table tb = table.new(position.top_right, 2, 11, bgcolor=color.new(#0b0f14, 10), border_color=#1f2937, border_width=1)
+var table tb = table.new(position.top_right, 2, 15, bgcolor=color.new(#0b0f14, 10), border_color=#1f2937, border_width=1)
 f_row(int r, string k, string v, color c) =>
     table.cell(tb, 0, r, k, text_color=color.new(#9ca3af, 0), text_size=size.small, text_halign=text.align_left)
     table.cell(tb, 1, r, v, text_color=c, text_size=size.small, text_halign=text.align_right)
+
+f_avg(float s, int n) =>
+    n > 0 ? str.tostring(s / n, "+#.##;-#.##") + "（" + str.tostring(n) + "）" : "-"
+f_cmp(float s1, int n1, float s0, int n0) =>
+    "✓ " + f_avg(s1, n1) + "  ✗ " + f_avg(s0, n0)
+f_cmpCol(float s1, int n1, float s0, int n0) =>
+    n1 > 0 and n0 > 0 ? (s1 / n1 > s0 / n0 ? color.green : color.red) : color.white
 
 if showTbl and barstate.islast
     wr   = nT > 0 ? float(nWin) / nT : na
@@ -321,3 +415,10 @@ if showTbl and barstate.islast
     f_row(8, "累積 / 最大回撤", str.tostring(sumR, "+#.#;-#.#") + "R / " + str.tostring(ddR, "#.#") + "R", sumR > 0 ? color.green : color.red)
     f_row(9, "累積金額（依本金手數）", str.tostring(sumUsd, "+#.##;-#.##"), sumUsd > 0 ? color.green : color.red)
     f_row(10, "ATR", str.tostring(atr, format.mintick), color.white)
+    f_row(11, "條件符合 ✓ / 不符合 ✗", "平均 R（筆數）", color.new(#9ca3af, 0))
+    if modeM != "關閉"
+        f_row(12, "MACD", f_cmp(sM1, nM1, sM0, nM0), f_cmpCol(sM1, nM1, sM0, nM0))
+    if modeR != "關閉"
+        f_row(13, "RSI", f_cmp(sR1, nR1, sR0, nR0), f_cmpCol(sR1, nR1, sR0, nR0))
+    if modeO != "關閉"
+        f_row(14, "OTE", f_cmp(sO1, nO1, sO0, nO0), f_cmpCol(sO1, nO1, sO0, nO0))
