@@ -8,7 +8,7 @@
 
 ## 寫 Pine 的固定規則（自己的標準）
 1. `//@version=6`，所有訊號只在 `barstate.isconfirmed` 判斷；大週期用 `request.security(..., expr[1], lookahead=barmerge.lookahead_on)` → 不重繪
-2. 下一根開盤進場；同一根同時碰到止損和止盈 → 算止損（保守）
+2. 下一根開盤進場；指標版同一根同時碰到止損和止盈 → 算止損（保守、會低估）；`strategy()` 宣告一律加 `use_bar_magnifier=true`（K 線放大鏡，需 Premium）
 3. 距離參數用 ATR 倍數，不寫死美元；成本用點差或「價格 %」
 4. 一律附統計表：筆數、勝率 vs 隨機基準、★ 平均每筆 R（含成本）、獲利因子、最大回撤
 5. 新條件先做成「關閉 / 標示 / 必要」三段，統計表分開算 ✓ / ✗ 的平均 R，用數據決定留不留

@@ -9,6 +9,7 @@ strategy("順勢掃流動性｜回測版", shorttitle="Trend-Sweep-BT", overlay=
      commission_type=strategy.commission.percent, commission_value=0.0025, slippage=2,
      margin_long=0.05, margin_short=0.05,
      process_orders_on_close=false, calc_on_every_tick=false,
+     use_bar_magnifier=true,  // K 線放大鏡：同根 K 碰到止損與止盈時用小週期判斷先後（需 Premium 以上，否則無效果）
      max_labels_count=500, max_lines_count=500)
 
 // ═══ 資金與風控 ═══

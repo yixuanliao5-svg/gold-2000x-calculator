@@ -9,7 +9,8 @@ strategy("XAU 狀態自適應 回測版 v1", shorttitle="XAU-Regime-BT", overlay
      default_qty_type=strategy.fixed, default_qty_value=1,
      commission_type=strategy.commission.cash_per_contract, commission_value=0.11,
      slippage=5, pyramiding=0, process_orders_on_close=false, calc_on_every_tick=false,
-     margin_long=0.05, margin_short=0.05)
+     margin_long=0.05, margin_short=0.05,
+     use_bar_magnifier=true)  // K 線放大鏡（需 Premium 以上）
 
 // ───────── 帳戶與合約 ─────────
 grpAcc   = "帳戶與合約"
