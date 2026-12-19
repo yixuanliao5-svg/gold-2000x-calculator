@@ -1,0 +1,337 @@
+//@version=6
+// 順勢掃流動性｜回測版 v1
+// 與指標版 trend_sweep.pine 同一套規則，改成 strategy()，用 TradingView「策略測試器」出正式報告。
+// 預設成本：手續費 0.0025%/邊（來回 ≈ 0.005% ≈ 黃金點差 $0.22）＋ 滑價 2 tick；可在「屬性」分頁修改。
+// 保證金預設 0.05%（= 2000 倍）。換其他商品請到「屬性」調整保證金、手續費。
+strategy("順勢掃流動性｜回測版", shorttitle="Trend-Sweep-BT", overlay=true,
+     initial_capital=10000, currency=currency.USD,
+     default_qty_type=strategy.fixed, default_qty_value=1, pyramiding=0,
+     commission_type=strategy.commission.percent, commission_value=0.0025, slippage=2,
+     margin_long=0.05, margin_short=0.05,
+     process_orders_on_close=false, calc_on_every_tick=false,
+     max_labels_count=500, max_lines_count=500)
+
+// ═══ 資金與風控 ═══
+grpR          = "資金與風控"
+risk_pct      = input.float(1.0, "每筆風險（% 權益）", minval=0.1, maxval=10, step=0.1, group=grpR, tooltip="下單量 = 權益 × 風險% ÷（止損距離 × 每點價值）")
+qty_step      = input.float(1.0, "最小下單單位", minval=0.0001, group=grpR, tooltip="TradingView 的 XAUUSD：1 單位 = 1 盎司 = 0.01 手。期貨會自動取整數口")
+allow_min_qty = input.bool(false, "資金不足最小單位時補齊", group=grpR, tooltip="勾選時：算出來不足最小單位仍下最小單位（實際風險會超過設定）；取消勾選時：直接跳過這筆")
+use_day       = input.bool(true, "啟用每日限制", inline="day", group=grpR, tooltip="勾選時：當天交易筆數或虧損達上限就停止開新單，隔天重置")
+day_trades    = input.int(3, "最多筆數", minval=1, inline="day", group=grpR)
+day_loss      = input.float(3.0, "最大虧損 %", minval=0.1, step=0.5, inline="day", group=grpR)
+use_kill      = input.bool(true, "啟用總回撤停機", inline="kill", group=grpR, tooltip="勾選時：權益從高點回撤達此 % 就平倉並永久停止（TradingView 內建風控）")
+kill_dd       = input.float(20, "回撤 %", minval=1, inline="kill", group=grpR)
+
+// ═══ 趨勢判斷 ═══
+grpT     = "趨勢判斷"
+htf      = input.timeframe("240", "大週期", group=grpT, tooltip="大週期收盤 > 快 EMA > 慢 EMA 才算上升趨勢（只讀已收盤 K，不重繪）")
+htf_fast = input.int(50, "大週期快 EMA", minval=2, inline="hema", group=grpT)
+htf_slow = input.int(200, "慢 EMA", minval=2, inline="hema", group=grpT)
+use_ltf  = input.bool(true, "圖表週期也要同向", inline="ltf", group=grpT, tooltip="勾選時：圖表週期快 EMA 也要在慢 EMA 之上（做多）")
+ltf_fast = input.int(21, "快", minval=2, inline="ltf", group=grpT)
+ltf_slow = input.int(50, "慢", minval=2, inline="ltf", group=grpT)
+use_er   = input.bool(false, "效率比過濾盤整", inline="er", group=grpT, tooltip="勾選時：近 N 根效率比 ≥ 門檻才交易")
+er_min   = input.float(0.25, "門檻", step=0.05, inline="er", group=grpT)
+er_len   = input.int(20, "週期", minval=2, inline="er", group=grpT)
+
+// ═══ 流動性與掃單 ═══
+grpL      = "流動性與掃單"
+piv_l     = input.int(5, "波段點左側根數", minval=1, inline="piv", group=grpL)
+piv_r     = input.int(3, "右側（確認延遲）", minval=1, inline="piv", group=grpL)
+min_swp   = input.float(0.05, "刺穿深度 最小（ATR ×）", step=0.05, inline="swp", group=grpL)
+max_swp   = input.float(1.5, "最大", step=0.1, inline="swp", group=grpL, tooltip="刺穿超過最大深度視為趨勢可能破壞，放棄")
+reclaim_n = input.int(3, "幾根內要收回", minval=0, group=grpL)
+req_csd   = input.bool(true, "收回時還要 CSD", group=grpL, tooltip="勾選時：收盤還要突破這段回調的起點（第一根反向 K 的開盤價）")
+atr_len   = input.int(14, "ATR 週期", minval=1, group=grpL)
+
+// ═══ 辨識條件 ═══
+grpI      = "辨識條件（關閉 / 標示 = 只記錄 / 必要 = 不符合就不做）"
+mode_m    = input.string("標示", "MACD", options=["關閉", "標示", "必要"], inline="m", group=grpI, tooltip="做多：收回那根的柱狀體比前一根高")
+m_fast    = input.int(12, "", minval=1, inline="m", group=grpI)
+m_slow    = input.int(26, "", minval=2, inline="m", group=grpI)
+m_sig     = input.int(9, "", minval=1, inline="m", group=grpI)
+mode_r    = input.string("標示", "RSI", options=["關閉", "標示", "必要"], inline="r", group=grpI, tooltip="做多：最近 N 根 RSI 曾 ≤ 下限、現在回到下限之上；做空相反")
+rsi_len   = input.int(14, "", minval=2, inline="r", group=grpI)
+rsi_lo    = input.float(40, "多 ≤", inline="r2", group=grpI)
+rsi_hi    = input.float(60, "空 ≥", inline="r2", group=grpI)
+rsi_look  = input.int(10, "回看", minval=1, inline="r2", group=grpI)
+mode_o    = input.string("標示", "OTE", options=["關閉", "標示", "必要"], inline="o", group=grpI, tooltip="掃單極點落在最近 N 根波段的回撤區間內")
+ote_len   = input.int(60, "回看", minval=10, inline="o", group=grpI)
+ote_a     = input.float(0.62, "回撤", step=0.01, inline="o2", group=grpI)
+ote_b     = input.float(0.79, "～", step=0.01, inline="o2", group=grpI)
+
+// ═══ 出場 ═══
+grpX      = "出場"
+sl_buf    = input.float(0.1, "止損放在掃單極點外（ATR ×）", step=0.05, group=grpX)
+use_tp1   = input.bool(true, "啟用 TP1 分批", inline="tp1", group=grpX, tooltip="勾選時：到 TP1 先平一部分，止損移到成本；取消勾選時：全部用移動止損出場")
+tp1_r     = input.float(1.5, "R", step=0.25, inline="tp1", group=grpX)
+tp1_pct   = input.float(50, "平倉 %", minval=1, maxval=100, inline="tp1", group=grpX)
+use_trail = input.bool(true, "啟用吊燈移動止損", inline="tr", group=grpX, tooltip="止損 = 最近 N 根最高 − K × ATR，只往有利方向移")
+ch_len    = input.int(22, "N", minval=2, inline="tr", group=grpX)
+ch_mult   = input.float(3.0, "K", step=0.25, inline="tr", group=grpX)
+trail_af  = input.bool(true, "TP1 之後才開始移動", group=grpX)
+use_maxr  = input.bool(false, "啟用最大止盈", inline="mx", group=grpX)
+max_r     = input.float(5.0, "R", step=0.5, inline="mx", group=grpX)
+use_time  = input.bool(true, "啟用時間出場", inline="tm", group=grpX)
+max_hold  = input.int(200, "持有超過幾根", minval=1, inline="tm", group=grpX)
+
+// ═══ 回測區間 ═══
+grpD    = "回測區間（樣本內 / 樣本外切分用）"
+t_start = input.time(timestamp("2018-01-01T00:00:00"), "開始", group=grpD)
+t_end   = input.time(timestamp("2099-01-01T00:00:00"), "結束", group=grpD)
+inRange = time >= t_start and time < t_end
+
+strategy.risk.max_drawdown(use_kill ? kill_dd : 100, strategy.percent_of_equity)
+
+// ═══ 指標計算 ═══
+atr = ta.atr(atr_len)
+[hF, hS, hC] = request.security(syminfo.tickerid, htf, [ta.ema(close, htf_fast)[1], ta.ema(close, htf_slow)[1], close[1]], lookahead=barmerge.lookahead_on)
+eF   = ta.ema(close, ltf_fast)
+eS   = ta.ema(close, ltf_slow)
+path = math.sum(math.abs(close - close[1]), er_len)
+er   = path > 0 ? math.abs(close - close[er_len]) / path : 0.0
+erOK = not use_er or er >= er_min
+trendUp = hC > hF and hF > hS and (not use_ltf or eF > eS) and erOK
+trendDn = hC < hF and hF < hS and (not use_ltf or eF < eS) and erOK
+
+[macdL, macdSg, macdH] = ta.macd(close, m_fast, m_slow, m_sig)
+rsi     = ta.rsi(close, rsi_len)
+rsiBull = ta.lowest(rsi, rsi_look) <= rsi_lo and rsi > rsi_lo
+rsiBear = ta.highest(rsi, rsi_look) >= rsi_hi and rsi < rsi_hi
+oteHi   = ta.highest(high, ote_len)[1]
+oteLo   = ta.lowest(low, ote_len)[1]
+
+chHi = ta.highest(high, ch_len) - ch_mult * atr
+chLo = ta.lowest(low, ch_len) + ch_mult * atr
+pl   = ta.pivotlow(low, piv_l, piv_r)
+ph   = ta.pivothigh(high, piv_l, piv_r)
+
+var float downRunOpen = na
+var float upRunOpen   = na
+if close < open and not (close[1] < open[1])
+    downRunOpen := open
+if close > open and not (close[1] > open[1])
+    upRunOpen := open
+
+// ═══ 安全下單數量 ═══
+calc_qty(float dist) =>
+    eq  = math.max(strategy.equity, 0)
+    pv  = syminfo.pointvalue
+    raw = dist > 0 and pv > 0 ? eq * risk_pct / 100 / (dist * pv) : 0.0
+    q   = math.floor(raw / qty_step + 1e-9) * qty_step
+    if syminfo.type == "futures"
+        q := math.floor(q)
+    if q <= 0 and allow_min_qty and eq > 0
+        q := syminfo.type == "futures" ? 1.0 : qty_step
+    q
+
+// ═══ 每日限制 ═══
+var int   dayN  = 0
+var float dayEq = na
+if timeframe.change("D") or na(dayEq)
+    dayN  := 0
+    dayEq := strategy.equity
+dayOK = not use_day or (dayN < day_trades and strategy.equity - dayEq > -dayEq * day_loss / 100)
+
+// ═══ 狀態 ═══
+var float liqLo  = na
+var float liqHi  = na
+var int   arm    = 0
+var float swExt  = na
+var int   swBar  = na
+var float csdLvl = na
+var float armLvl = na
+
+var int    trDir   = 0
+var string trId    = ""
+var float  trStop  = na
+var float  trTp1   = na
+var float  trMax   = na
+var float  initQty = 0.0
+var bool   hit1    = false
+var int    sigBar  = na
+var float  riskUsd = na
+var float  npEntry = 0.0
+var int    ctEntry = 0
+var bool   fM      = false
+var bool   fR      = false
+var bool   fO      = false
+
+var int   nP  = 0
+var int   nPW = 0
+var float sR  = 0.0
+var int   nM1 = 0
+var int   nM0 = 0
+var int   nR1 = 0
+var int   nR0 = 0
+var int   nO1 = 0
+var int   nO0 = 0
+var float sM1 = 0.0
+var float sM0 = 0.0
+var float sR1 = 0.0
+var float sR0 = 0.0
+var float sO1 = 0.0
+var float sO0 = 0.0
+
+// ── 部位結束：統計這一整筆（含分批）的 R ──
+if trDir != 0 and strategy.position_size == 0 and bar_index > sigBar and strategy.closedtrades == ctEntry
+    // 訂單沒成交（例如停機後）→ 不計
+    trDir := 0
+if trDir != 0 and strategy.position_size == 0 and bar_index > sigBar
+    r = riskUsd > 0 ? (strategy.netprofit - npEntry) / riskUsd : 0.0
+    nP  += 1
+    nPW += r > 0 ? 1 : 0
+    sR  += r
+    if fM
+        nM1 += 1
+        sM1 += r
+    else
+        nM0 += 1
+        sM0 += r
+    if fR
+        nR1 += 1
+        sR1 += r
+    else
+        nR0 += 1
+        sR0 += r
+    if fO
+        nO1 += 1
+        sO1 += r
+    else
+        nO0 += 1
+        sO0 += r
+    trDir := 0
+
+// ── 持倉管理：保本、移動止損、時間出場 ──
+if trDir != 0 and strategy.position_size != 0
+    if use_tp1 and not hit1 and math.abs(strategy.position_size) < initQty - qty_step * 0.5
+        hit1 := true
+    avg = strategy.position_avg_price
+    if hit1
+        trStop := trDir == 1 ? math.max(trStop, avg) : math.min(trStop, avg)
+    if use_trail and (not trail_af or not use_tp1 or hit1)
+        trStop := trDir == 1 ? math.max(trStop, chHi) : math.min(trStop, chLo)
+    strategy.exit("Run", trId, qty_percent=100, stop=trStop, limit=trMax, comment_loss="止損 / 移動止損", comment_profit="最大止盈")
+    if use_tp1 and not hit1
+        strategy.exit("TP1", trId, qty_percent=tp1_pct, limit=trTp1, stop=trStop, comment_profit="TP1", comment_loss="止損")
+    if use_time and bar_index - strategy.opentrades.entry_bar_index(0) >= max_hold
+        strategy.close(trId, comment="時間出場")
+
+// ── 流動性 ──
+if not na(pl)
+    liqLo := pl
+if not na(ph)
+    liqHi := ph
+
+// ── 掃單 → 收回 ──
+int sig = 0
+if arm == 0 and strategy.position_size == 0 and trDir == 0
+    if trendUp and not na(liqLo) and low < liqLo - min_swp * atr
+        if low < liqLo - max_swp * atr
+            liqLo := na
+        else
+            arm    := 1
+            swExt  := low
+            swBar  := bar_index
+            csdLvl := downRunOpen
+            armLvl := liqLo
+    else if trendDn and not na(liqHi) and high > liqHi + min_swp * atr
+        if high > liqHi + max_swp * atr
+            liqHi := na
+        else
+            arm    := -1
+            swExt  := high
+            swBar  := bar_index
+            csdLvl := upRunOpen
+            armLvl := liqHi
+if arm == 1
+    if low < swExt
+        swExt  := low
+        csdLvl := downRunOpen
+    trig = math.max(armLvl, req_csd and not na(csdLvl) ? csdLvl : armLvl)
+    if swExt < armLvl - max_swp * atr or bar_index - swBar > reclaim_n or not trendUp
+        arm   := 0
+        liqLo := na
+    else if close > trig
+        sig   := 1
+        arm   := 0
+        liqLo := na
+else if arm == -1
+    if high > swExt
+        swExt  := high
+        csdLvl := upRunOpen
+    trig = math.min(armLvl, req_csd and not na(csdLvl) ? csdLvl : armLvl)
+    if swExt > armLvl + max_swp * atr or bar_index - swBar > reclaim_n or not trendDn
+        arm   := 0
+        liqHi := na
+    else if close < trig
+        sig   := -1
+        arm   := 0
+        liqHi := na
+
+// ── 下單 ──
+if sig != 0 and strategy.position_size == 0 and trDir == 0
+    rngO = oteHi - oteLo
+    retr = rngO > 0 ? (sig == 1 ? (oteHi - swExt) / rngO : (swExt - oteLo) / rngO) : na
+    okM  = sig == 1 ? macdH > macdH[1] : macdH < macdH[1]
+    okR  = sig == 1 ? rsiBull : rsiBear
+    okO  = not na(retr) and retr >= ote_a and retr <= ote_b
+    pass = (mode_m != "必要" or okM) and (mode_r != "必要" or okR) and (mode_o != "必要" or okO)
+    tag  = (mode_m == "關閉" ? "" : " M" + (okM ? "✓" : "✗")) + (mode_r == "關閉" ? "" : " R" + (okR ? "✓" : "✗")) + (mode_o == "關閉" ? "" : " O" + (okO ? "✓" : "✗"))
+    sl   = sig == 1 ? swExt - sl_buf * atr : swExt + sl_buf * atr
+    dist = math.abs(close - sl)
+    q    = calc_qty(dist)
+    if pass and dayOK and inRange and q > 0
+        trDir   := sig
+        trId    := sig == 1 ? "順勢多" : "順勢空"
+        trStop  := sl
+        trTp1   := close + sig * tp1_r * dist
+        trMax   := use_maxr ? close + sig * max_r * dist : na
+        initQty := q
+        hit1    := false
+        sigBar  := bar_index
+        riskUsd := dist * q * syminfo.pointvalue
+        npEntry := strategy.netprofit
+        ctEntry := strategy.closedtrades
+        fM      := okM
+        fR      := okR
+        fO      := okO
+        dayN    += 1
+        strategy.entry(trId, sig == 1 ? strategy.long : strategy.short, qty=q, comment=trId + tag)
+        strategy.exit("Run", trId, qty_percent=100, stop=sl, limit=trMax, comment_loss="止損 / 移動止損", comment_profit="最大止盈")
+        if use_tp1
+            strategy.exit("TP1", trId, qty_percent=tp1_pct, limit=trTp1, stop=sl, comment_profit="TP1", comment_loss="止損")
+        alert(syminfo.ticker + " " + trId + "｜止損 " + str.tostring(sl, format.mintick) + "｜TP1 " + str.tostring(trTp1, format.mintick) + "｜數量 " + str.tostring(q) + tag, alert.freq_once_per_bar_close)
+    else
+        why = not pass ? "條件不符" : not dayOK ? "每日上限" : not inRange ? "區間外" : "數量不足"
+        label.new(bar_index, sig == 1 ? low : high, "略過：" + why + tag, style = sig == 1 ? label.style_label_up : label.style_label_down,
+             color=color.new(#4b5563, 0), textcolor=color.white, size=size.tiny)
+
+// ═══ 圖表視覺化 ═══
+inPos = strategy.position_size != 0
+bgcolor(trendUp ? color.new(#22c55e, 94) : trendDn ? color.new(#ef4444, 94) : na, title="趨勢背景")
+plot(eF, "圖表快 EMA", color.new(#22c55e, 40))
+plot(eS, "圖表慢 EMA", color.new(#ef4444, 40))
+plot(inPos ? strategy.position_avg_price : na, "平均成本線", color.orange, 2, plot.style_linebr)
+plot(inPos ? trStop : na, "止損 / 移動止損線", color.red, 2, plot.style_linebr)
+plot(inPos and use_tp1 and not hit1 ? trTp1 : na, "TP1 目標線", color.green, 2, plot.style_linebr)
+plot(liqLo, "流動性（波段低）", color.new(#38bdf8, 50), 1, plot.style_linebr)
+plot(liqHi, "流動性（波段高）", color.new(#f472b6, 50), 1, plot.style_linebr)
+
+// ═══ 條件拆分統計（策略測試器沒有的部分）═══
+var table tb = table.new(position.bottom_right, 2, 6, bgcolor=color.new(#0b0f14, 10), border_color=#1f2937, border_width=1)
+f_avg(float s, int n) =>
+    n > 0 ? str.tostring(s / n, "+#.##;-#.##") + "R（" + str.tostring(n) + "）" : "-"
+f_row(int r, string k, string v, color c) =>
+    table.cell(tb, 0, r, k, text_color=color.new(#9ca3af, 0), text_size=size.small, text_halign=text.align_left)
+    table.cell(tb, 1, r, v, text_color=c, text_size=size.small, text_halign=text.align_right)
+f_col(float s1, int n1, float s0, int n0) =>
+    n1 > 0 and n0 > 0 ? (s1 / n1 > s0 / n0 ? color.green : color.red) : color.white
+
+if barstate.islast
+    f_row(0, "整筆部位（含分批）", "筆數 " + str.tostring(nP) + "｜勝率 " + (nP > 0 ? str.tostring(float(nPW) / nP * 100, "#") + "%" : "-"), color.white)
+    f_row(1, "★ 平均每筆", f_avg(sR, nP), nP > 0 and sR > 0 ? color.green : color.red)
+    f_row(2, "條件", "✓ 平均 R（筆數）｜✗ 平均 R（筆數）", color.new(#9ca3af, 0))
+    f_row(3, "MACD", "✓ " + f_avg(sM1, nM1) + "｜✗ " + f_avg(sM0, nM0), f_col(sM1, nM1, sM0, nM0))
+    f_row(4, "RSI", "✓ " + f_avg(sR1, nR1) + "｜✗ " + f_avg(sR0, nR0), f_col(sR1, nR1, sR0, nR0))
+    f_row(5, "OTE", "✓ " + f_avg(sO1, nO1) + "｜✗ " + f_avg(sO0, nO0), f_col(sO1, nO1, sO0, nO0))
