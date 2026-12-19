@@ -46,6 +46,12 @@ cDn       = input.color(color.new(#22d3ee, 0), "大週期陰線", group=grpV)
 showRng   = input.bool(true, "畫出目前 CRT 區間高低", group=grpV)
 showCd    = input.bool(true, "顯示第一個週期的收盤倒數", group=grpV)
 showTbl   = input.bool(true, "顯示表格", group=grpV)
+showOb    = input.bool(true, "OB：進場前最後一根反向 K（推測規則）", group=grpV)
+obExt     = input.int(15, "OB 延伸根數", minval=1, group=grpV)
+showOte   = input.bool(true, "OTE：掃單那段走勢 0.62–0.79 回撤區（推測規則）", group=grpV)
+oteBars   = input.int(15, "OTE 延伸根數", minval=1, group=grpV)
+showFib   = input.bool(true, "Fibo EL 帶：上一根大週期 K 的極端區（推測規則）", group=grpV)
+fibDepth  = input.float(0.21, "Fibo EL 帶厚度（區間寬 ×，0.21 = 0.79–1.0）", step=0.01, group=grpV)
 statStart = input.time(timestamp("2020-01-01T00:00:00"), "統計起始時間", group=grpV)
 
 w1f = w1 / 100
@@ -92,6 +98,7 @@ type CRT
     float  pL
     int    arm     = 0
     float  swExt
+    float  legExt
     float  csdLvl
     bool   gFvg    = false
     bool   gIfvg   = false
@@ -142,6 +149,7 @@ type CRT
     label  rHl
     label  rLl
     label  tag
+    box    fb
 
 f_nm(simple string t) =>
     s = timeframe.in_seconds(t)
@@ -305,6 +313,32 @@ method enter(CRT c, int d) =>
         c.bT3 := b3
         c.lSl := a4
         c.bSl := b4
+        // OTE：從掃單極點到目前極點這段走勢的 0.62–0.79 回撤
+        if showOte
+            hiL  = d == 1 ? c.legExt : c.swExt
+            loL  = d == 1 ? c.swExt : c.legExt
+            rngL = hiL - loL
+            if rngL > 0
+                z1  = d == 1 ? hiL - 0.62 * rngL : loL + 0.62 * rngL
+                z2  = d == 1 ? hiL - 0.79 * rngL : loL + 0.79 * rngL
+                zm  = d == 1 ? hiL - 0.705 * rngL : loL + 0.705 * rngL
+                box.new(bar_index, math.max(z1, z2), bar_index + oteBars, math.min(z1, z2), border_color=color.new(#f59e0b, 40), border_width=1,
+                     bgcolor=color.new(#f59e0b, 78), text=c.nm + " OTE", text_color=color.new(#fbbf24, 0), text_size=size.small)
+                line.new(bar_index, zm, bar_index + oteBars, zm, color=color.new(#fbbf24, 20), style=line.style_dashed)
+        // OB：進場前 10 根內最後一根反向 K
+        if showOb
+            float obH = na
+            float obL = na
+            int   obX = na
+            for i = 0 to 10
+                if (d == 1 and close[i] < open[i]) or (d == -1 and close[i] > open[i])
+                    obH := high[i]
+                    obL := low[i]
+                    obX := bar_index - i
+                    break
+            if not na(obH)
+                box.new(obX, obH, obX + obExt, obL, border_width=0, bgcolor=color.new(#a855f7, 55),
+                     text="OB", text_color=color.new(#f3e8ff, 0), text_size=size.small, text_halign=text.align_right)
         if d == 1
             c.nL += 1
         else
@@ -324,31 +358,37 @@ method scan(CRT c) =>
             if low < c.pL - minSwp * atr
                 c.arm    := 1
                 c.swExt  := low
+                c.legExt := high
                 c.csdLvl := downRunOpen
             else if high > c.pH + minSwp * atr
                 c.arm    := -1
                 c.swExt  := high
+                c.legExt := low
                 c.csdLvl := upRunOpen
         else if c.arm == 1 and low < c.swExt
             // 掃得更深：確認重新計算
             c.swExt  := low
+            c.legExt := high
             c.csdLvl := downRunOpen
             c.gFvg   := false
             c.gIfvg  := false
             c.gCsd   := false
         else if c.arm == -1 and high > c.swExt
             c.swExt  := high
+            c.legExt := low
             c.csdLvl := upRunOpen
             c.gFvg   := false
             c.gIfvg  := false
             c.gCsd   := false
         if c.arm == 1
+            c.legExt := math.max(c.legExt, high)
             c.gFvg  := c.gFvg or bullFvg
             c.gIfvg := c.gIfvg or bullIfvg
             c.gCsd  := c.gCsd or (not na(c.csdLvl) and close > c.csdLvl)
             if close > c.pL and (not reqCsd or c.gCsd) and (not reqFvg or c.gFvg) and (not reqIfvg or c.gIfvg)
                 c.enter(1)
         else if c.arm == -1
+            c.legExt := math.min(c.legExt, low)
             c.gFvg  := c.gFvg or bearFvg
             c.gIfvg := c.gIfvg or bearIfvg
             c.gCsd  := c.gCsd or (not na(c.csdLvl) and close < c.csdLvl)
@@ -397,6 +437,15 @@ method drawHtf(CRT c, int base) =>
     c.tag := label.new(base + int(k * 3 / 2), top, c.nm, style=label.style_label_down, color=color.new(color.black, 100), textcolor=chart.fg_color, size=size.small)
 
 method drawRange(CRT c) =>
+    box.delete(c.fb)
+    if showFib and not na(c.pH) and c.hc.size() > 0
+        rng  = c.pH - c.pL
+        bear = c.hc.last() < c.ho.last()
+        top  = bear ? c.pH : c.pL + fibDepth * rng
+        bot  = bear ? c.pH - fibDepth * rng : c.pL
+        c.fb := box.new(c.cStart, top, bar_index + 40, bot, border_width=0,
+             bgcolor = bear ? color.new(#7c3aed, 82) : color.new(#4f46e5, 82),
+             text = c.nm + " Fibo EL " + (bear ? "▼" : "▲"), text_color = bear ? color.new(#f87171, 0) : color.new(#34d399, 0), text_size=size.small)
     line.delete(c.rH)
     line.delete(c.rL)
     label.delete(c.rHl)
